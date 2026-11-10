@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>InvoiceSystem — Automated Invoice Processing & Management</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- ====================================================================
+         1. SIDEBAR (Dark Navy)
+         ==================================================================== -->
+    <aside class="sidebar" id="app-sidebar" aria-label="Main Navigation">
+      <div class="sidebar-header">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+            <line x1="16" y1="13" x2="8" y2="13"></line>
+            <line x1="16" y1="17" x2="8" y2="17"></line>
+            <polyline points="10 9 9 9 8 9"></polyline>
+          </svg>
+        </div>
+        <span class="brand-title">InvoiceSystem</span>
+        <span class="brand-badge">v1.0</span>
+      </div>
+
+      <nav class="sidebar-nav">
+        <a class="nav-item active" id="nav-dashboard" data-view="view-dashboard" role="button" tabindex="0">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="9"></rect>
+            <rect x="14" y="3" width="7" height="5"></rect>
+            <rect x="14" y="12" width="7" height="9"></rect>
+            <rect x="3" y="16" width="7" height="5"></rect>
+          </svg>
+          <span>Dashboard</span>
+        </a>
+
+        <a class="nav-item" id="nav-invoices" data-view="view-invoices" role="button" tabindex="0">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="8" y1="6" x2="21" y2="6"></line>
+            <line x1="8" y1="12" x2="21" y2="12"></line>
+            <line x1="8" y1="18" x2="21" y2="18"></line>
+            <line x1="3" y1="6" x2="3.01" y2="6"></line>
+            <line x1="3" y1="12" x2="3.01" y2="12"></line>
+            <line x1="3" y1="18" x2="3.01" y2="18"></line>
+          </svg>
+          <span>Invoices</span>
+        </a>
+
+        <a class="nav-item" id="nav-upload" data-view="view-upload" role="button" tabindex="0">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <span>Upload</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="system-status">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>System Operational</span>
+        </div>
+        <a href="/docs" target="_blank" rel="noopener noreferrer" class="api-link">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+            <polyline points="15 3 21 3 21 9"></polyline>
+            <line x1="10" y1="14" x2="21" y2="3"></line>
+          </svg>
+          <span>API Docs (Swagger)</span>
+        </a>
+      </div>
+    </aside>
+
+    <!-- ====================================================================
+         2. MAIN WRAPPER (Top Header + Content Views)
+         ==================================================================== -->
+    <div class="main-wrapper">
+      <header class="top-header">
+        <div class="header-left">
+          <button type="button" class="menu-toggle-btn" id="menu-toggle-btn" aria-label="Toggle Navigation Menu">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+          </button>
+          <div class="header-title-group">
+            <h1 class="page-title" id="page-title">Dashboard</h1>
+            <p class="page-subtitle" id="page-subtitle">Consolidated overview of invoices and processing metrics</p>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <button type="button" class="btn btn-outline btn-sm" id="btn-refresh" title="Refresh data">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
+            <span>Refresh</span>
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-top-upload">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+            <span>Upload Invoice</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="main-content">
+        <!-- ==================================================================
+             VIEW 1: DASHBOARD
+             ================================================================== -->
+        <section id="view-dashboard" class="view-section active" aria-labelledby="page-title">
+          <!-- Stat Cards -->
+          <div class="stats-grid">
+            <!-- Stat 1: Total Invoices -->
+            <div class="stat-card" id="card-stat-count">
+              <div class="stat-header">
+                <span class="stat-label">Total Invoices</span>
+                <div class="stat-icon-wrapper stat-icon-blue" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                  </svg>
+                </div>
+              </div>
+              <div class="stat-value" id="val-total-invoices">--</div>
+              <div class="stat-footer">
+                <span>Documents parsed and recorded</span>
+              </div>
+            </div>
+
+            <!-- Stat 2: Total EUR -->
+            <div class="stat-card" id="card-stat-eur">
+              <div class="stat-header">
+                <span class="stat-label">Total Invoiced (EUR)</span>
+                <div class="stat-icon-wrapper stat-icon-green" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="12" y1="1" x2="12" y2="23"></line>
+                    <path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"></path>
+                  </svg>
+                </div>
+              </div>
+              <div class="stat-value" id="val-total-eur">€ --</div>
+              <div class="stat-footer">
+                <span>Consolidated sum of EUR invoices</span>
+              </div>
+            </div>
+
+            <!-- Stat 3: Totals by Currency -->
+            <div class="stat-card" id="card-stat-currencies">
+              <div class="stat-header">
+                <span class="stat-label">Totals by Currency</span>
+                <div class="stat-icon-wrapper stat-icon-amber" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="10"></circle>
+                    <line x1="2" y1="12" x2="22" y2="12"></line>
+                    <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
+                  </svg>
+                </div>
+              </div>
+              <div class="stat-value" style="font-size: 1.25rem;" id="val-currencies-count">Multi-Currency</div>
+              <div class="currency-pill-list" id="val-other-currencies-list">
+                <span class="currency-pill">Loading currencies...</span>
+              </div>
+            </div>
+
+            <!-- Stat 4: Latest Invoice -->
+            <div class="stat-card" id="card-stat-latest">
+              <div class="stat-header">
+                <span class="stat-label">Latest Invoice</span>
+                <div class="stat-icon-wrapper stat-icon-purple" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="10"></circle>
+                    <polyline points="12 6 12 12 16 14"></polyline>
+                  </svg>
+                </div>
+              </div>
+              <div class="stat-value" style="font-size: 1.3rem;" id="val-latest-invoice-amount">No Invoices</div>
+              <div class="stat-footer" id="val-latest-invoice-details">
+                <span>No activity recorded yet</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Recent Invoices Card -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Recent Invoices</h2>
+                <p class="card-description">Last 5 invoices submitted and recorded in the system</p>
+              </div>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-dashboard-view-all">View All Invoices &rarr;</button>
+            </div>
+
+            <div class="table-wrapper" tabindex="0" role="region" aria-label="Recent Invoices Table">
+              <table class="data-table" id="dashboard-recent-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Supplier</th>
+                    <th scope="col">Invoice Number</th>
+                    <th scope="col">Invoice Date</th>
+                    <th scope="col" class="col-numeric">Subtotal</th>
+                    <th scope="col" class="col-numeric">VAT</th>
+                    <th scope="col" class="col-numeric">Total</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="dashboard-recent-tbody">
+                  <tr>
+                    <td colspan="7" class="table-empty-state">
+                      Loading recent invoices...
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================================================================
+             VIEW 2: INVOICES (SEARCH & FILTERS)
+             ================================================================== -->
+        <section id="view-invoices" class="view-section" aria-labelledby="invoices-list-title">
+          <!-- Search & Filters -->
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title" id="invoices-list-title">Search & Filters</h2>
+            </div>
+            <div class="card-body">
+              <form id="filter-form" class="filter-bar" onsubmit="return false;">
+                <div class="form-group">
+                  <label for="filter-company">Supplier / Company</label>
+                  <input type="text" id="filter-company" class="form-input" placeholder="e.g. BOUWPUNT, Betonix...">
+                </div>
+
+                <div class="form-group">
+                  <label for="filter-number">Invoice Number</label>
+                  <input type="text" id="filter-number" class="form-input" placeholder="e.g. 2026-001...">
+                </div>
+
+                <div class="form-group">
+                  <label for="filter-start-date">Start Date</label>
+                  <input type="date" id="filter-start-date" class="form-input">
+                </div>
+
+                <div class="form-group">
+                  <label for="filter-end-date">End Date</label>
+                  <input type="date" id="filter-end-date" class="form-input">
+                </div>
+
+                <div style="display: flex; gap: 8px;">
+                  <button type="button" class="btn btn-primary" id="btn-apply-filters">Filter</button>
+                  <button type="button" class="btn btn-secondary" id="btn-clear-filters">Clear</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <!-- All Invoices Table -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">All Invoices</h3>
+                <p class="card-description" id="invoices-count-label">Loading records...</p>
+              </div>
+            </div>
+
+            <div class="table-wrapper" tabindex="0" role="region" aria-label="All Invoices List">
+              <table class="data-table" id="invoices-list-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Supplier</th>
+                    <th scope="col">Invoice Number</th>
+                    <th scope="col">Invoice Date</th>
+                    <th scope="col" class="col-numeric">Subtotal</th>
+                    <th scope="col" class="col-numeric">VAT</th>
+                    <th scope="col" class="col-numeric">Total</th>
+                    <th scope="col">Currency</th>
+                    <th scope="col" class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="invoices-list-tbody">
+                  <tr>
+                    <td colspan="8" class="table-empty-state">
+                      Loading invoices list...
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="pagination-bar">
+              <span id="pagination-info">Page 1</span>
+              <div class="pagination-controls">
+                <button type="button" class="btn btn-outline btn-sm" id="btn-prev-page" disabled>&larr; Previous</button>
+                <button type="button" class="btn btn-outline btn-sm" id="btn-next-page">Next &rarr;</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================================================================
+             VIEW 3: UPLOAD INVOICE (PDF)
+             ================================================================== -->
+        <section id="view-upload" class="view-section" aria-labelledby="upload-title">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title" id="upload-title">Upload Invoice (PDF)</h2>
+                <p class="card-description">Submit a PDF invoice for automated OCR data extraction and AI structuring</p>
+              </div>
+            </div>
+
+            <div class="card-body">
+              <div class="dropzone-container">
+                <!-- Dropzone Zone -->
+                <div class="dropzone" id="upload-dropzone" role="button" tabindex="0" aria-label="PDF upload dropzone">
+                  <div class="dropzone-icon" aria-hidden="true">
+                    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                      <polyline points="17 8 12 3 7 8"></polyline>
+                      <line x1="12" y1="3" x2="12" y2="15"></line>
+                    </svg>
+                  </div>
+                  <div>
+                    <h3 class="dropzone-title">Drag and drop your PDF file here</h3>
+                    <p class="dropzone-subtitle">or click to browse from your computer</p>
+                  </div>
+                  <span class="dropzone-meta">PDF files up to 10 MB • Automatic %PDF- header validation</span>
+                  <input type="file" id="pdf-file-input" accept="application/pdf" style="display: none;">
+                  <button type="button" class="btn btn-outline btn-sm" id="btn-browse-file">Browse File</button>
+                </div>
+
+                <!-- Selected File Display -->
+                <div class="selected-file-display" id="selected-file-box">
+                  <div class="file-info">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                      <polyline points="14 2 14 8 20 8"></polyline>
+                    </svg>
+                    <div>
+                      <div class="file-name" id="selected-file-name">invoice.pdf</div>
+                      <div class="file-size" id="selected-file-size">0 KB</div>
+                    </div>
+                  </div>
+                  <button type="button" class="btn btn-outline btn-sm" id="btn-remove-file" title="Remove selected file">&times; Remove</button>
+                </div>
+
+                <!-- Async Option Toggle -->
+                <div class="upload-options">
+                  <input type="checkbox" id="chk-async-process" checked>
+                  <div class="option-text">
+                    <h4>Asynchronous Processing (Recommended)</h4>
+                    <p>Enqueues processing into the Celery & Redis pipeline in the background with secure lease fencing and real-time tracking.</p>
+                  </div>
+                </div>
+
+                <!-- Submit Button -->
+                <div>
+                  <button type="button" class="btn btn-primary btn-lg" id="btn-submit-upload" disabled>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="20 6 9 17 4 12"></polyline>
+                    </svg>
+                    <span>Submit and Process</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Processing Status & Tracking Area -->
+              <div class="tracking-card" id="tracking-card">
+                <div class="tracking-header">
+                  <div>
+                    <h3 style="font-size: 1rem; font-weight: 600;">Processing Status</h3>
+                    <p style="font-size: 0.8rem; color: var(--color-text-muted);" id="tracking-job-id">Job ID: --</p>
+                  </div>
+                  <span class="badge badge-info" id="tracking-status-badge">PENDING</span>
+                </div>
+
+                <div class="progress-container">
+                  <div class="progress-bar" id="tracking-progress-bar" style="width: 20%;"></div>
+                </div>
+
+                <ul class="tracking-steps" id="tracking-steps-list">
+                  <li class="tracking-step completed" id="step-upload">
+                    <span class="step-icon">&check;</span>
+                    <span>1. PDF upload completed and validated on disk</span>
+                  </li>
+                  <li class="tracking-step current" id="step-enqueue">
+                    <span class="step-icon">&bull;</span>
+                    <span>2. Task queued and published to Redis</span>
+                  </li>
+                  <li class="tracking-step" id="step-process">
+                    <span class="step-icon">&bull;</span>
+                    <span>3. Celery worker processing OCR and data extraction</span>
+                  </li>
+                  <li class="tracking-step" id="step-persist">
+                    <span class="step-icon">&bull;</span>
+                    <span>4. Invoice structured and saved to PostgreSQL</span>
+                  </li>
+                </ul>
+
+                <div id="tracking-result-box" style="margin-top: 10px; display: none;">
+                  <!-- Success or error feedback injected dynamically -->
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       INVOICE DETAILS MODAL (<dialog> HTML5 Native & Accessible)
+       ====================================================================== -->
+  <dialog id="invoice-detail-dialog" class="invoice-dialog" aria-labelledby="dialog-title">
+    <div class="dialog-content">
+      <div class="dialog-header">
+        <div class="dialog-title-group">
+          <h2 id="dialog-title">Invoice Details</h2>
+          <span id="dialog-invoice-number">Invoice #--</span>
+        </div>
+        <form method="dialog">
+          <button type="submit" class="btn-close" aria-label="Close Details Modal">&times;</button>
+        </form>
+      </div>
+
+      <div class="dialog-body">
+        <!-- General Document Information -->
+        <div class="detail-section">
+          <h3 class="detail-section-title">General Document Information</h3>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <span class="detail-item-label">Supplier / Company</span>
+              <span class="detail-item-value" id="dlg-company-name">--</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-item-label">VAT / Tax Number</span>
+              <span class="detail-item-value" id="dlg-vat-number">--</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-item-label">Invoice Date</span>
+              <span class="detail-item-value" id="dlg-invoice-date">--</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-item-label">Due Date</span>
+              <span class="detail-item-value" id="dlg-due-date">--</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-item-label">Purchase Order (PO)</span>
+              <span class="detail-item-value" id="dlg-po">--</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-item-label">Delivery Type</span>
+              <span class="detail-item-value" id="dlg-delivery-type">--</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Addresses -->
+        <div class="detail-section">
+          <h3 class="detail-section-title">Addresses</h3>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <span class="detail-item-label">Billing Address</span>
+              <span class="detail-item-value" id="dlg-billing-address">--</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-item-label">Delivery Address</span>
+              <span class="detail-item-value" id="dlg-delivery-address">--</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Financial Summary -->
+        <div class="detail-section">
+          <h3 class="detail-section-title">Financial Summary</h3>
+          <div class="detail-financial-card">
+            <div class="financial-breakdown">
+              <div>
+                <span class="detail-item-label">Subtotal</span>
+                <div style="font-size: 1.15rem; font-weight: 600;" id="dlg-subtotal">--</div>
+              </div>
+              <div>
+                <span class="detail-item-label">VAT</span>
+                <div style="font-size: 1.15rem; font-weight: 600;" id="dlg-vat-amount">--</div>
+              </div>
+              <div>
+                <span class="detail-item-label">Currency</span>
+                <div style="font-size: 1.15rem; font-weight: 600;" id="dlg-currency">--</div>
+              </div>
+            </div>
+            <div class="financial-total">
+              <span class="detail-item-label">Total Invoiced</span>
+              <div class="total-amount" id="dlg-total-amount">--</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- File Metadata & Integrity -->
+        <div class="detail-section">
+          <h3 class="detail-section-title">Original File & Integrity</h3>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <span class="detail-item-label">Original Filename</span>
+              <span class="detail-item-value" id="dlg-original-filename">--</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-item-label">SHA-256 Hash</span>
+              <span class="detail-item-value" style="font-family: var(--font-mono); font-size: 0.75rem;" id="dlg-file-hash">--</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-item-label">Registration Date</span>
+              <span class="detail-item-value" id="dlg-created-at">--</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Extracted Text (Collapsible) -->
+        <details class="raw-text-wrapper">
+          <summary>View Full Extracted Text (OCR / Digital)</summary>
+          <pre id="dlg-raw-text">Loading extracted text...</pre>
+        </details>
+      </div>
+
+      <div class="dialog-footer">
+        <a href="#" id="dlg-download-pdf-btn" class="btn btn-primary" target="_blank" rel="noopener noreferrer">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+          <span>Download Original PDF</span>
+        </a>
+
+        <form method="dialog">
+          <button type="submit" class="btn btn-secondary">Close</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ======================================================================
+       CONFIRM DELETE INVOICE MODAL (<dialog> HTML5 Native & Accessible)
+       ====================================================================== -->
+  <dialog id="invoice-delete-dialog" class="invoice-delete-dialog" aria-labelledby="delete-dialog-title">
+    <div class="dialog-content" style="max-width: 520px;">
+      <div class="dialog-header" style="background-color: #fef2f2; border-bottom: 1px solid #fee2e2;">
+        <div class="dialog-title-group">
+          <h2 id="delete-dialog-title" style="color: #991b1b; display: flex; align-items: center; gap: 8px;">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 6h18"></path>
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+              <line x1="10" y1="11" x2="10" y2="17"></line>
+              <line x1="14" y1="11" x2="14" y2="17"></line>
+            </svg>
+            <span>Delete Invoice?</span>
+          </h2>
+        </div>
+        <button type="button" class="btn-close" id="btn-delete-dialog-close" aria-label="Close Confirmation Modal">&times;</button>
+      </div>
+
+      <div class="dialog-body" style="padding: 24px; gap: 16px;">
+        <p style="color: var(--color-text-main); font-size: 0.95rem; margin: 0;">
+          Are you sure you want to permanently remove this invoice record from the system?
+        </p>
+
+        <div class="delete-info-card" style="background: var(--color-surface-muted); border: 1px solid var(--color-border); border-radius: var(--border-radius-md); padding: 16px; display: flex; flex-direction: column; gap: 8px; font-size: 0.9rem;">
+          <div style="display: flex; justify-content: space-between;">
+            <span style="color: var(--color-text-muted);">Supplier:</span>
+            <strong id="del-modal-company" style="color: var(--color-text-main);">--</strong>
+          </div>
+          <div style="display: flex; justify-content: space-between;">
+            <span style="color: var(--color-text-muted);">Invoice Number:</span>
+            <strong id="del-modal-number" style="color: var(--color-text-main);">--</strong>
+          </div>
+          <div style="display: flex; justify-content: space-between;">
+            <span style="color: var(--color-text-muted);">Total Invoiced:</span>
+            <strong id="del-modal-total" style="color: var(--color-text-main);">--</strong>
+          </div>
+        </div>
+
+        <div class="delete-warning-box" style="background-color: #fff1f2; border: 1px solid #fecdd3; border-radius: var(--border-radius-md); padding: 12px 16px; display: flex; gap: 10px; align-items: flex-start; color: #9f1239; font-size: 0.85rem;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink: 0; margin-top: 2px;" aria-hidden="true">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+            <line x1="12" y1="9" x2="12" y2="13"></line>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+          <span><strong>Warning:</strong> This invoice will be permanently removed from the dashboard and database. The physical PDF file remains securely preserved on disk.</span>
+        </div>
+
+        <div id="del-modal-error" style="display: none; background-color: #fef2f2; border: 1px solid #f87171; color: #991b1b; padding: 10px 14px; border-radius: var(--border-radius-md); font-size: 0.85rem;"></div>
+      </div>
+
+      <div class="dialog-footer" style="padding: 16px 24px; background-color: #fafbfc; border-top: 1px solid var(--color-border); display: flex; justify-content: flex-end; gap: 10px;">
+        <button type="button" class="btn btn-secondary" id="btn-cancel-delete">Cancel</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-delete">
+          <span>Delete Invoice</span>
+        </button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Application Logic (ES Module) -->
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
