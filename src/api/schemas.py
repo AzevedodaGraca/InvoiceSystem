@@ -157,6 +157,20 @@ class ParseInvoiceResponse(BaseModel):
     parsed_invoice: Optional[ParsedInvoice] = None
 
 
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
+class AuthStatusResponse(BaseModel):
+    authenticated: bool
+    username: str
+
+
+class LogoutResponse(BaseModel):
+    message: str
+
+
 
 
 

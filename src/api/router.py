@@ -7,7 +7,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Cookie, Depends, File, Header, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select, update, delete, and_, or_, func, text as sa_text
 from sqlalchemy.exc import IntegrityError
@@ -29,11 +29,26 @@ from src.api.schemas import (
     InvoiceResponse,
     DuplicateInvoiceInfo,
     DuplicateInvoiceResponse,
+    LoginRequest,
+    AuthStatusResponse,
+    LogoutResponse,
 )
 from src.config import settings
 from src.database.models import Invoice, Job, JobStatus
 from src.database.session import get_db, get_sync_db
 from src.worker.tasks import process_invoice_task, recover_stale_jobs
+from src.services.auth_service import (
+    SESSION_COOKIE_NAME,
+    AuthConfigurationError,
+    SessionStoreError,
+    authenticate_user,
+    check_login_rate_limit,
+    create_session,
+    invalidate_session,
+    record_failed_login,
+    reset_login_rate_limit,
+    validate_session,
+)
 from src.services.ocr_service import OCRService
 from src.services.pdf_service import PDFServiceError, OCRError
 from src.services.deduplication_service import (
@@ -49,7 +64,124 @@ import anyio
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1")
+
+async def require_authenticated_user(
+    session_cookie: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> str:
+    """
+    Shared authentication dependency protecting all InvoiceSystem API routes.
+    Validates the HttpOnly opaque session cookie against Redis (fail-closed).
+    """
+    username = await anyio.to_thread.run_sync(validate_session, session_cookie)
+    if not username:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+        )
+    return username
+
+
+auth_router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
+admin_router = APIRouter(prefix="/api/v1")
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_authenticated_user)])
+
+
+@auth_router.post(
+    "/login",
+    response_model=AuthStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Administrator Login",
+    description="Authenticates the single administrator account and sets an HttpOnly session cookie.",
+)
+async def login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+):
+    client_ip = request.client.host if request.client else "unknown"
+    allowed, retry_after = await anyio.to_thread.run_sync(check_login_rate_limit, client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    is_valid = await anyio.to_thread.run_sync(
+        authenticate_user, payload.username, payload.password
+    )
+    if not is_valid:
+        await anyio.to_thread.run_sync(record_failed_login, client_ip)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+        )
+
+    await anyio.to_thread.run_sync(reset_login_rate_limit, client_ip)
+    username = (settings.APP_ADMIN_USERNAME or payload.username).strip()
+
+    try:
+        session_token = await anyio.to_thread.run_sync(create_session, username)
+    except AuthConfigurationError:
+        logger.error("Login succeeded credential check but SESSION_SECRET_KEY is not configured properly.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is not configured.",
+        )
+    except SessionStoreError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service temporarily unavailable.",
+        )
+
+    max_age = max(60, int(settings.SESSION_TTL_HOURS) * 3600)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=session_token,
+        max_age=max_age,
+        path="/",
+        httponly=True,
+        secure=settings.is_production,
+        samesite="lax",
+    )
+    return AuthStatusResponse(authenticated=True, username=username)
+
+
+@auth_router.post(
+    "/logout",
+    response_model=LogoutResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Logout",
+    description="Invalidates the active server-side session and clears the authentication cookie.",
+)
+async def logout(
+    response: Response,
+    session_cookie: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+):
+    if session_cookie:
+        await anyio.to_thread.run_sync(invalidate_session, session_cookie)
+
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=settings.is_production,
+        samesite="lax",
+    )
+    return LogoutResponse(message="Logged out successfully.")
+
+
+@auth_router.get(
+    "/me",
+    response_model=AuthStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Current Authentication State",
+    description="Returns minimal authentication state for the active session, or 401 if unauthenticated.",
+)
+async def auth_me(
+    username: str = Depends(require_authenticated_user),
+):
+    return AuthStatusResponse(authenticated=True, username=username)
 
 
 class FileSizeExceededError(Exception):
@@ -326,6 +458,7 @@ async def upload_invoice(
     try:
         text, ocr_used, parsed_dict = await OCRService.extract_invoice_text(unique_filename)
     except FileNotFoundError as fnf:
+        logger.error(f"Uploaded file missing during extraction for '{original_filename}': {str(fnf)}")
         if os.path.exists(file_path):
             try:
                 os.remove(file_path)
@@ -333,9 +466,10 @@ async def upload_invoice(
                 pass
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(fnf),
+            detail="Uploaded file could not be found for processing.",
         )
     except OCRError as oe:
+        logger.error(f"OCR engine error during sync upload for '{original_filename}': {str(oe)}")
         if os.path.exists(file_path):
             try:
                 os.remove(file_path)
@@ -343,9 +477,10 @@ async def upload_invoice(
                 pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"OCR engine error: {str(oe)}",
+            detail="Failed to extract text from PDF document using OCR.",
         )
     except PDFServiceError as pe:
+        logger.error(f"PDFService error during sync upload for '{original_filename}': {str(pe)}")
         if os.path.exists(file_path):
             try:
                 os.remove(file_path)
@@ -353,9 +488,10 @@ async def upload_invoice(
                 pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process/extract text from PDF: {str(pe)}",
+            detail="Failed to process and extract text from PDF document.",
         )
     except Exception as e:
+        logger.exception(f"Unexpected error during sync extraction for '{original_filename}': {str(e)}")
         if os.path.exists(file_path):
             try:
                 os.remove(file_path)
@@ -363,7 +499,7 @@ async def upload_invoice(
                 pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"An unexpected error occurred during extraction: {str(e)}",
+            detail="An unexpected error occurred during invoice extraction.",
         )
 
     if not parsed_dict:
@@ -844,6 +980,12 @@ async def get_dashboard_summary(
 async def extract_text(
     payload: ExtractTextRequest,
 ):
+    if settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This legacy endpoint is disabled in production.",
+        )
+
     # 1. Sanitize the filename to prevent security issues/path traversal
     sanitized_filename = sanitize_filename(payload.filename)
 
@@ -856,26 +998,28 @@ async def extract_text(
             ocr_used=ocr_used,
         )
     except FileNotFoundError as fnf:
+        logger.warning(f"extract-text file not found '{sanitized_filename}': {str(fnf)}")
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(fnf),
+            detail="Requested PDF file not found.",
         )
     except OCRError as oe:
-        # Configuration or tool issue with OCR (e.g. tesseract/poppler missing)
+        logger.error(f"OCR engine error in extract-text for '{sanitized_filename}': {str(oe)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"OCR engine error: {str(oe)}",
+            detail="Failed to extract text from PDF document using OCR.",
         )
     except PDFServiceError as pe:
-        # Standard processing/extraction error
+        logger.error(f"PDFService error in extract-text for '{sanitized_filename}': {str(pe)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process/extract text from PDF: {str(pe)}",
+            detail="Failed to process and extract text from PDF document.",
         )
     except Exception as e:
+        logger.exception(f"Unexpected error in extract-text for '{sanitized_filename}': {str(e)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"An unexpected error occurred during extraction: {str(e)}",
+            detail="An unexpected error occurred during text extraction.",
         )
 
 
@@ -932,6 +1076,12 @@ async def parse_invoice(
     payload: ParseInvoiceRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    if settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="This legacy endpoint is disabled in production.",
+        )
+
     # 1. Sanitize the filename to prevent security issues/path traversal
     sanitized_filename = sanitize_filename(payload.filename)
 
@@ -939,24 +1089,28 @@ async def parse_invoice(
     try:
         text, ocr_used, parsed_dict = await OCRService.extract_invoice_text(sanitized_filename)
     except FileNotFoundError as fnf:
+        logger.warning(f"parse-invoice file not found '{sanitized_filename}': {str(fnf)}")
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(fnf),
+            detail="Requested PDF file not found.",
         )
     except OCRError as oe:
+        logger.error(f"OCR engine error in parse-invoice for '{sanitized_filename}': {str(oe)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"OCR engine error: {str(oe)}",
+            detail="Failed to extract text from PDF document using OCR.",
         )
     except PDFServiceError as pe:
+        logger.error(f"PDFService error in parse-invoice for '{sanitized_filename}': {str(pe)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process/extract text from PDF: {str(pe)}",
+            detail="Failed to process and extract text from PDF document.",
         )
     except Exception as e:
+        logger.exception(f"Unexpected error in parse-invoice for '{sanitized_filename}': {str(e)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"An unexpected error occurred during extraction: {str(e)}",
+            detail="An unexpected error occurred during invoice parsing.",
         )
 
     if not parsed_dict:
@@ -1256,17 +1410,32 @@ async def retry_job(
     )
 
 
-@router.post(
+async def verify_admin_or_session(
+    x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    session_cookie: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
+) -> str:
+    """
+    Allows operational recovery via X-Admin-Key (preserving fail-closed 403 semantics)
+    or via a valid authenticated administrator session cookie.
+    """
+    if session_cookie:
+        username = await anyio.to_thread.run_sync(validate_session, session_cookie)
+        if username:
+            return username
+    return await verify_admin_api_key(x_admin_key=x_admin_key)
+
+
+@admin_router.post(
     "/jobs/recover-stale",
     response_model=RecoverStaleJobsResponse,
     status_code=status.HTTP_200_OK,
     summary="Recover Stale and Orphaned Jobs",
-    description="Admin endpoint to recover PROCESSING jobs with expired leases and PENDING jobs older than timeout. Protected by X-Admin-Key.",
+    description="Admin endpoint to recover PROCESSING jobs with expired leases and PENDING jobs older than timeout. Protected by X-Admin-Key or authenticated admin session.",
 )
 async def recover_stale_jobs_endpoint(
     max_retries: int = Query(default=3, ge=1, le=10),
     pending_timeout_minutes: int = Query(default=10, ge=1, le=1440),
-    _admin: str = Depends(verify_admin_api_key),
+    _admin: str = Depends(verify_admin_or_session),
 ):
     def _run_recover():
         with get_sync_db() as sync_db:

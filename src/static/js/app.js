@@ -9,6 +9,9 @@ import * as api from './api.js';
 
 // Global Application State
 const state = {
+  isAuthenticated: false,
+  isLoggingIn: false,
+  isCheckingAuth: false,
   currentView: 'view-dashboard',
   pollingIntervalId: null,
   activeJobId: null,
@@ -1187,17 +1190,28 @@ export function showNotification(message, type = 'success') {
   toast.style.gap = '10px';
   toast.style.transition = 'opacity 0.3s ease, transform 0.3s ease';
 
+  const iconWrapper = document.createElement('span');
+  iconWrapper.setAttribute('aria-hidden', 'true');
+  iconWrapper.style.display = 'inline-flex';
+  iconWrapper.style.flexShrink = '0';
+
   if (type === 'success') {
     toast.style.backgroundColor = '#ecfdf5';
     toast.style.color = '#065f46';
     toast.style.border = '1px solid #a7f3d0';
-    toast.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg><span>${message}</span>`;
+    iconWrapper.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
   } else {
     toast.style.backgroundColor = '#fef2f2';
     toast.style.color = '#991b1b';
     toast.style.border = '1px solid #fecaca';
-    toast.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg><span>${message}</span>`;
+    iconWrapper.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#dc2626" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>';
   }
+
+  const messageSpan = document.createElement('span');
+  messageSpan.textContent = String(message ?? '');
+
+  toast.appendChild(iconWrapper);
+  toast.appendChild(messageSpan);
 
   container.appendChild(toast);
   setTimeout(() => {
@@ -1208,10 +1222,148 @@ export function showNotification(message, type = 'success') {
 }
 
 // ----------------------------------------------------------------------------
+// 6.5 Authentication & Session Lifecycle (Stage 6.1)
+// ----------------------------------------------------------------------------
+
+function showLoginError(msg) {
+  const errEl = document.getElementById('login-error');
+  if (!errEl) return;
+  if (msg) {
+    errEl.textContent = msg;
+    errEl.hidden = false;
+  } else {
+    errEl.textContent = '';
+    errEl.hidden = true;
+  }
+}
+
+function showLoginScreen(errorMsg = '') {
+  state.isAuthenticated = false;
+  stopJobPolling();
+
+  const appContainer = document.getElementById('app-container');
+  const loginScreen = document.getElementById('login-screen');
+  const passwordInput = document.getElementById('login-password');
+  const usernameInput = document.getElementById('login-username');
+
+  if (appContainer) appContainer.hidden = true;
+  if (loginScreen) loginScreen.hidden = false;
+  if (passwordInput) passwordInput.value = '';
+  showLoginError(errorMsg);
+
+  if (usernameInput && !usernameInput.value) {
+    usernameInput.focus();
+  }
+}
+
+function showAuthenticatedApp() {
+  state.isAuthenticated = true;
+  showLoginError('');
+
+  const loginScreen = document.getElementById('login-screen');
+  const appContainer = document.getElementById('app-container');
+  const passwordInput = document.getElementById('login-password');
+
+  if (passwordInput) passwordInput.value = '';
+  if (loginScreen) loginScreen.hidden = true;
+  if (appContainer) appContainer.hidden = false;
+
+  loadDashboard();
+}
+
+function handleUnauthorized() {
+  if (!state.isAuthenticated) {
+    return;
+  }
+  showLoginScreen('Your session has expired. Please sign in again.');
+}
+
+async function initAuth() {
+  if (state.isCheckingAuth) return;
+  state.isCheckingAuth = true;
+  try {
+    await api.checkAuth();
+    showAuthenticatedApp();
+  } catch (_) {
+    showLoginScreen();
+  } finally {
+    state.isCheckingAuth = false;
+  }
+}
+
+async function handleLoginSubmit(event) {
+  event.preventDefault();
+  if (state.isLoggingIn) return;
+
+  const usernameInput = document.getElementById('login-username');
+  const passwordInput = document.getElementById('login-password');
+  const submitBtn = document.getElementById('btn-login-submit');
+
+  const username = usernameInput ? usernameInput.value.trim() : '';
+  const password = passwordInput ? passwordInput.value : '';
+
+  if (!username || !password) {
+    showLoginError('Please enter both username and password.');
+    return;
+  }
+
+  state.isLoggingIn = true;
+  showLoginError('');
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Signing in...';
+  }
+
+  try {
+    await api.login(username, password);
+    showAuthenticatedApp();
+  } catch (err) {
+    if (err.status === 429) {
+      showLoginError('Too many failed login attempts. Please wait and try again.');
+    } else if (err.status === 401) {
+      showLoginError('Invalid username or password.');
+    } else {
+      showLoginError('Unable to sign in right now. Please try again.');
+    }
+    if (passwordInput) passwordInput.value = '';
+  } finally {
+    state.isLoggingIn = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Sign In';
+    }
+  }
+}
+
+async function handleLogout() {
+  try {
+    await api.logout();
+  } catch (_) {
+    // Always clear client UI state even if network request fails
+  }
+  showLoginScreen();
+  showToast('Signed out successfully.', 'success');
+}
+
+// ----------------------------------------------------------------------------
 // 7. Application Initialization & Event Binding
 // ----------------------------------------------------------------------------
 
 document.addEventListener('DOMContentLoaded', () => {
+  // Register global 401 handler before any API calls
+  api.setUnauthorizedHandler(handleUnauthorized);
+
+  // Login Form & Logout Control
+  const loginForm = document.getElementById('login-form');
+  if (loginForm) {
+    loginForm.addEventListener('submit', handleLoginSubmit);
+  }
+
+  const btnLogout = document.getElementById('btn-logout');
+  if (btnLogout) {
+    btnLogout.addEventListener('click', handleLogout);
+  }
+
   // Navigation Clicks
   const navDashboard = document.getElementById('nav-dashboard');
   const navInvoices = document.getElementById('nav-invoices');
@@ -1317,8 +1469,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // Setup Upload & Dropzone
   setupUploadHandlers();
 
-  // Load Initial Dashboard
-  loadDashboard();
+  // Check authentication status before loading any dashboard data
+  initAuth();
 });
 
 // Clear polling on window unload / close

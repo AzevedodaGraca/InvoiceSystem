@@ -1,14 +1,17 @@
 import logging
 import os
 import sys
+from contextlib import asynccontextmanager
+from typing import Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from src.api.router import router
-from src.config import settings
+from src.api.router import admin_router, auth_router, router
+from src.config import Settings, settings
 
 # 1. Setup Logging
 logging.basicConfig(
@@ -18,53 +21,165 @@ logging.basicConfig(
 )
 logger = logging.getLogger("src")
 
-# 2. Initialize FastAPI
-app = FastAPI(
-    title="Automated Invoice Processing API",
-    description="Production-ready asynchronous API for parsing PDF invoices and extracting structured data using Google Gemini API.",
-    version="1.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
-)
-
-# 3. Add CORS Middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Adjust for production requirements
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# 4. Include API Router
-app.include_router(router)
-
-# 5. Static Files Directory & Mount
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
-os.makedirs(STATIC_DIR, exist_ok=True)
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+# Content-Security-Policy tailored for the existing Vanilla JS frontend.
+# Note: 'unsafe-inline' is permitted for style-src only because existing HTML/JS
+# uses inline style attributes; script-src is strictly limited to 'self'.
+FRONTEND_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self'; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
 
 
-# 6. Global Exception Handler
-@app.exception_handler(Exception)
-async def global_exception_handler(request: Request, exc: Exception):
-    logger.exception(f"Unhandled exception during request {request.url.path}: {str(exc)}")
-    return JSONResponse(
-        status_code=500,
-        content={"detail": "An internal server error occurred. Please contact support."},
+def _extract_origin(url_value: str) -> Optional[str]:
+    """Extract normalized 'scheme://netloc' origin from an Origin or Referer URL."""
+    if not url_value:
+        return None
+    parsed = urlparse(url_value.strip())
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _get_request_origin(request: Request) -> str:
+    """Determine the request's own origin, respecting X-Forwarded-Proto if present."""
+    forwarded_proto = request.headers.get("x-forwarded-proto")
+    scheme = (forwarded_proto.split(",")[0].strip().lower() if forwarded_proto else request.url.scheme.lower())
+    host = (request.headers.get("host") or request.url.netloc).strip().lower()
+    return f"{scheme}://{host}"
+
+
+def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
+    """Application factory supporting both default runtime and production/test configurations."""
+    cfg = app_settings or settings
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        cfg.validate_security_config()
+        yield
+
+    # 2. Initialize FastAPI (disable interactive docs in production)
+    application = FastAPI(
+        title="Automated Invoice Processing API",
+        description="Private single-user asynchronous API for parsing PDF invoices and extracting structured data.",
+        version="1.0.0",
+        docs_url=None if cfg.is_production else "/docs",
+        redoc_url=None if cfg.is_production else "/redoc",
+        openapi_url=None if cfg.is_production else "/openapi.json",
+        lifespan=lifespan,
     )
 
+    # 3. Hardened CORS Middleware (never uses wildcard '*' with credentials)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Accept", "X-Admin-Key", "X-Requested-With"],
+    )
 
-# 7. Root Route
-@app.get("/", tags=["UI", "Health"])
-async def root(request: Request):
-    index_file = os.path.join(STATIC_DIR, "index.html")
-    accept_header = request.headers.get("accept", "")
-    if os.path.exists(index_file) and "application/json" not in accept_header:
-        return FileResponse(index_file, media_type="text/html")
-    return {
-        "app_name": app.title,
-        "version": app.version,
-        "status": "healthy",
-        "documentation": "/docs",
-    }
+    # 4. CSRF Protection Middleware (Origin / Referer / Sec-Fetch-Site validation)
+    @application.middleware("http")
+    async def csrf_protection_middleware(request: Request, call_next):
+        if request.method.upper() in STATE_CHANGING_METHODS:
+            trusted_origins = {_get_request_origin(request)}
+            for allowed in cfg.cors_origins_list:
+                norm = _extract_origin(allowed)
+                if norm:
+                    trusted_origins.add(norm)
+
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            origin_header = request.headers.get("origin")
+            referer_header = request.headers.get("referer")
+
+            if origin_header:
+                req_origin = _extract_origin(origin_header)
+                if not req_origin or req_origin not in trusted_origins:
+                    logger.warning(f"CSRF rejected: untrusted Origin '{origin_header}' on {request.url.path}")
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "CSRF validation failed: untrusted origin."},
+                    )
+            elif referer_header:
+                ref_origin = _extract_origin(referer_header)
+                if not ref_origin or ref_origin not in trusted_origins:
+                    logger.warning(f"CSRF rejected: untrusted Referer on {request.url.path}")
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "CSRF validation failed: untrusted referer."},
+                    )
+            elif sec_fetch_site == "cross-site":
+                logger.warning(f"CSRF rejected: Sec-Fetch-Site=cross-site on {request.url.path}")
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "CSRF validation failed: cross-site request rejected."},
+                )
+
+        return await call_next(request)
+
+    # 5. Security Headers Middleware
+    @application.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+
+        # Apply strict CSP to application routes; allow Swagger/ReDoc assets in dev only
+        path = request.url.path
+        if cfg.is_production or path not in ("/docs", "/redoc", "/openapi.json"):
+            response.headers["Content-Security-Policy"] = FRONTEND_CSP
+
+        # Enable HSTS in production HTTPS deployments only
+        if cfg.is_production:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+        return response
+
+    # 6. Include API Routers
+    application.include_router(auth_router)
+    application.include_router(admin_router)
+    application.include_router(router)
+
+    # 7. Static Files Directory & Mount
+    os.makedirs(STATIC_DIR, exist_ok=True)
+    application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    # 8. Global Exception Handler
+    @application.exception_handler(Exception)
+    async def global_exception_handler(request: Request, exc: Exception):
+        logger.exception(f"Unhandled exception during request {request.url.path}: {str(exc)}")
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "An internal server error occurred. Please contact support."},
+        )
+
+    # 9. Root Route
+    @application.get("/", tags=["UI", "Health"])
+    async def root(request: Request):
+        index_file = os.path.join(STATIC_DIR, "index.html")
+        accept_header = request.headers.get("accept", "")
+        if os.path.exists(index_file) and "application/json" not in accept_header:
+            return FileResponse(index_file, media_type="text/html")
+        payload = {
+            "app_name": application.title,
+            "version": application.version,
+            "status": "healthy",
+        }
+        if not cfg.is_production:
+            payload["documentation"] = "/docs"
+        return payload
+
+    return application
+
+
+app = create_app()

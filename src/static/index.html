@@ -7,7 +7,43 @@
   <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
-  <div class="app-container">
+  <!-- ======================================================================
+       0. AUTHENTICATION LOGIN SCREEN (Shown until session verified)
+       ====================================================================== -->
+  <section id="login-screen" class="login-screen" aria-labelledby="login-title" hidden>
+    <div class="login-card">
+      <div class="login-header">
+        <div class="brand-icon login-brand-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+        </div>
+        <h1 id="login-title" class="login-title">InvoiceSystem</h1>
+        <p class="login-subtitle">Sign in to access your private invoice dashboard</p>
+      </div>
+
+      <form id="login-form" class="login-form" novalidate>
+        <div class="login-field">
+          <label for="login-username">Username</label>
+          <input type="text" id="login-username" name="username" autocomplete="username" required placeholder="Enter username">
+        </div>
+
+        <div class="login-field">
+          <label for="login-password">Password</label>
+          <input type="password" id="login-password" name="password" autocomplete="current-password" required placeholder="Enter password">
+        </div>
+
+        <div id="login-error" class="login-error" role="alert" hidden></div>
+
+        <button type="submit" id="btn-login-submit" class="btn btn-primary login-submit-btn">
+          <span>Sign In</span>
+        </button>
+      </form>
+    </div>
+  </section>
+
+  <div class="app-container" id="app-container" hidden>
     <!-- ====================================================================
          1. SIDEBAR (Dark Navy)
          ==================================================================== -->
@@ -109,6 +145,14 @@
               <line x1="5" y1="12" x2="19" y2="12"></line>
             </svg>
             <span>Upload Invoice</span>
+          </button>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-logout" title="Sign out">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+              <polyline points="16 17 21 12 16 7"></polyline>
+              <line x1="21" y1="12" x2="9" y2="12"></line>
+            </svg>
+            <span>Logout</span>
           </button>
         </div>
       </header>
