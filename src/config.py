@@ -36,6 +36,10 @@ class Settings(BaseSettings):
 
     # General Settings
     UPLOAD_DIR: str = "./uploads"
+    QUARANTINE_DIR: str = "./quarantine"
+    BACKUP_DIR: str = "./backups"
+    BACKUP_RETENTION_COUNT: int = 14
+    BACKUP_PG_DOCKER_SERVICE: str = "postgres"
     LOG_LEVEL: str = "INFO"
 
     # Settings configurations to load from .env
