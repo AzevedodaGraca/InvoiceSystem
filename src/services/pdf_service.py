@@ -6,6 +6,8 @@ import pdfplumber
 from pdf2image import convert_from_path
 import pytesseract
 
+from src.config import settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -63,9 +65,16 @@ class PDFService:
                     "On macOS, run 'brew install tesseract' to enable scanned PDF processing."
                 )
 
-            # Convert PDF pages to PIL images (requires poppler installed on system)
+            # Convert PDF pages to PIL images (bounded by OCR_MAX_PAGES and OCR_DPI to prevent OOM)
+            max_pages = max(1, int(settings.OCR_MAX_PAGES))
+            ocr_dpi = max(72, min(400, int(settings.OCR_DPI)))
             try:
-                images = convert_from_path(file_path)
+                images = convert_from_path(
+                    file_path,
+                    dpi=ocr_dpi,
+                    first_page=1,
+                    last_page=max_pages,
+                )
             except Exception as e:
                 logger.error(f"Failed to convert PDF pages to images: {str(e)}")
                 raise OCRError(

@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     # CORS Settings (comma-separated explicit origins; empty = same-origin only)
     CORS_ORIGINS: str = ""
 
+    # OCR & Celery Resource Limits (Stage 6.3)
+    OCR_MAX_PAGES: int = 20
+    OCR_DPI: int = 200
+    CELERY_TASK_SOFT_TIME_LIMIT: int = 180
+    CELERY_TASK_TIME_LIMIT: int = 240
+
     # General Settings
     UPLOAD_DIR: str = "./uploads"
     QUARANTINE_DIR: str = "./quarantine"

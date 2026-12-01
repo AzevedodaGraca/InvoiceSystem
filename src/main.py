@@ -9,9 +9,13 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+import anyio
+import redis
+from sqlalchemy import text as sa_text
 
 from src.api.router import admin_router, auth_router, router
 from src.config import Settings, settings
+from src.database.session import AsyncSessionLocal
 
 # 1. Setup Logging
 logging.basicConfig(
@@ -163,7 +167,64 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
             content={"detail": "An internal server error occurred. Please contact support."},
         )
 
-    # 9. Root Route
+    # 9. Health & Readiness Endpoints (unauthenticated, zero secret leakage)
+    @application.get("/health", tags=["Health"])
+    async def health_check():
+        """Lightweight liveness probe confirming the FastAPI process is running."""
+        return {"status": "ok"}
+
+    @application.get("/ready", tags=["Health"])
+    async def readiness_check():
+        """
+        Readiness probe verifying PostgreSQL connectivity, Redis connectivity,
+        and upload directory writability without exposing sensitive details.
+        """
+        checks = {
+            "database": "error",
+            "redis": "error",
+            "storage": "error",
+        }
+
+        # 1. PostgreSQL check
+        try:
+            async with AsyncSessionLocal() as db:
+                await db.execute(sa_text("SELECT 1"))
+            checks["database"] = "ok"
+        except Exception as exc:
+            logger.error(f"Readiness check failed (database): {type(exc).__name__}")
+
+        # 2. Redis check
+        def _ping_redis() -> bool:
+            client = redis.from_url(
+                cfg.CELERY_BROKER_URL,
+                socket_connect_timeout=2,
+                socket_timeout=2,
+            )
+            return bool(client.ping())
+
+        try:
+            if await anyio.to_thread.run_sync(_ping_redis):
+                checks["redis"] = "ok"
+        except Exception as exc:
+            logger.error(f"Readiness check failed (redis): {type(exc).__name__}")
+
+        # 3. Upload storage check
+        try:
+            upload_dir = os.path.abspath(cfg.UPLOAD_DIR)
+            if os.path.isdir(upload_dir) and os.access(upload_dir, os.W_OK):
+                checks["storage"] = "ok"
+        except Exception as exc:
+            logger.error(f"Readiness check failed (storage): {type(exc).__name__}")
+
+        all_ok = all(v == "ok" for v in checks.values())
+        if all_ok:
+            return {"status": "ready", "checks": checks}
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "checks": checks},
+        )
+
+    # 10. Root Route
     @application.get("/", tags=["UI", "Health"])
     async def root(request: Request):
         index_file = os.path.join(STATIC_DIR, "index.html")

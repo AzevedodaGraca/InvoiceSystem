@@ -1,0 +1,30 @@
+# =============================================================================
+# InvoiceSystem Production Reverse Proxy (Caddy) — Stage 6.3
+# =============================================================================
+# Domain is configured via APP_DOMAIN in .env (e.g. invoices.yourdomain.com).
+# When APP_DOMAIN is a real public domain with DNS pointed to this VPS, Caddy
+# automatically provisions and renews Let's Encrypt TLS certificates and
+# redirects all HTTP (port 80) traffic to HTTPS (port 443).
+# =============================================================================
+
+{$APP_DOMAIN} {
+    # Allow up to 12 MB request body (compatible with 10 MB PDF upload + multipart overhead)
+    request_body {
+        max_size 12MB
+    }
+
+    # Defense-in-depth HTTP security headers (complements FastAPI middleware)
+    header {
+        -Server
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    }
+
+    # Reverse proxy all requests to the internal FastAPI container
+    reverse_proxy api:8000 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
