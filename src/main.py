@@ -1,6 +1,9 @@
 import logging
 import os
+import re
 import sys
+import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 from urllib.parse import urlparse
@@ -27,6 +30,7 @@ logger = logging.getLogger("src")
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 # Content-Security-Policy tailored for the existing Vanilla JS frontend.
 # Note: 'unsafe-inline' is permitted for style-src only because existing HTML/JS
@@ -130,10 +134,18 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
 
         return await call_next(request)
 
-    # 5. Security Headers Middleware
+    # 5. Security Headers & Request-ID Correlation Middleware
     @application.middleware("http")
     async def security_headers_middleware(request: Request, call_next):
+        raw_req_id = (request.headers.get("x-request-id") or "").strip()
+        request_id = raw_req_id if REQUEST_ID_PATTERN.match(raw_req_id) else uuid.uuid4().hex[:16]
+        request.state.request_id = request_id
+
+        start = time.monotonic()
         response = await call_next(request)
+        elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
+
+        response.headers["X-Request-ID"] = request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -146,6 +158,12 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
         # Enable HSTS in production HTTPS deployments only
         if cfg.is_production:
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+        if not path.startswith("/static/"):
+            logger.info(
+                f"req_id={request_id} method={request.method} path={path} "
+                f"status={response.status_code} duration_ms={elapsed_ms}"
+            )
 
         return response
 

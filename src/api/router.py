@@ -50,6 +50,7 @@ from src.services.auth_service import (
     validate_session,
 )
 from src.services.ocr_service import OCRService
+from src.services.ops_service import collect_operational_status
 from src.services.pdf_service import PDFServiceError, OCRError
 from src.services.deduplication_service import (
     compute_normalized_identity,
@@ -1182,6 +1183,8 @@ def sanitize_error_message(raw_error: Optional[str]) -> Optional[str]:
         return "Failed to parse structured invoice data from document."
     if "exceeded maximum automatic retry" in lower_err:
         return "Exceeded maximum automatic retry attempts (3). Manual retry required."
+    if "timed out" in lower_err or "soft time limit" in lower_err:
+        return "Invoice processing timed out."
 
     # Generic sanitization: strip filesystem paths and limit length
     clean = re.sub(r'(/[a-zA-Z0-9_\.\-]+)+', '[path]', raw_error)
@@ -1447,6 +1450,18 @@ async def recover_stale_jobs_endpoint(
 
     result_dict = await anyio.to_thread.run_sync(_run_recover)
     return RecoverStaleJobsResponse(**result_dict)
+
+
+@admin_router.get(
+    "/ops/status",
+    status_code=status.HTTP_200_OK,
+    summary="Operational Health & Monitoring Status",
+    description="Returns sanitized DB, Redis, Celery worker, queue, job, disk, and backup telemetry. Protected by X-Admin-Key or admin session.",
+)
+async def get_ops_status(
+    _admin: str = Depends(verify_admin_or_session),
+):
+    return await anyio.to_thread.run_sync(collect_operational_status)
 
 
 

@@ -2,11 +2,13 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Dict, List, Optional
 
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import and_, or_, update, delete, text as sa_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
@@ -218,6 +220,7 @@ def process_invoice_task(job_id_str: str) -> str:
     strict path traversal validation, and a transactional write barrier.
     """
     job_id = uuid.UUID(job_id_str)
+    task_start = time.monotonic()
     logger.info(f"Starting async invoice processing for Job ID: {job_id}")
 
     with get_sync_db() as db:
@@ -296,9 +299,23 @@ def process_invoice_task(job_id_str: str) -> str:
             # 3.1 Extracção de Texto (OCR / Digital)
             try:
                 raw_text, ocr_used = PDFService.extract_text(file_path)
-                logger.info(f"Job {job_id}: Text extracted successfully (OCR used: {ocr_used}).")
+                logger.info(
+                    f"Job {job_id} (invoice={job.invoice_id}): Text extracted successfully "
+                    f"(OCR used: {ocr_used}, elapsed_s={time.monotonic() - task_start:.2f})."
+                )
+            except SoftTimeLimitExceeded:
+                elapsed = time.monotonic() - task_start
+                logger.error(
+                    f"Job {job_id} (invoice={job.invoice_id}) exceeded soft time limit during OCR "
+                    f"(elapsed_s={elapsed:.2f})."
+                )
+                _fail_job(db, job_id, fencing_token, "Invoice processing timed out.")
+                return f"Job {job_id} failed: soft time limit exceeded."
             except (PDFServiceError, OCRError, Exception) as ocr_err:
-                logger.error(f"OCR/text extraction failed for Job {job_id}: {str(ocr_err)}")
+                logger.error(
+                    f"OCR/text extraction failed for Job {job_id} (invoice={job.invoice_id}, "
+                    f"elapsed_s={time.monotonic() - task_start:.2f}): {str(ocr_err)}"
+                )
                 sanitized_err = f"Text extraction error: {str(ocr_err)}"
                 _fail_job(db, job_id, fencing_token, sanitized_err)
                 return f"Job {job_id} failed: OCR error."
@@ -311,9 +328,23 @@ def process_invoice_task(job_id_str: str) -> str:
             # 3.2 Parsing da Factura com InvoiceParserService
             try:
                 parsed_dict = InvoiceParserService.parse_invoice_text(raw_text)
-                logger.info(f"Job {job_id}: Text parsed successfully with InvoiceParserService.")
+                logger.info(
+                    f"Job {job_id} (invoice={job.invoice_id}): Text parsed successfully "
+                    f"(elapsed_s={time.monotonic() - task_start:.2f})."
+                )
+            except SoftTimeLimitExceeded:
+                elapsed = time.monotonic() - task_start
+                logger.error(
+                    f"Job {job_id} (invoice={job.invoice_id}) exceeded soft time limit during parsing "
+                    f"(elapsed_s={elapsed:.2f})."
+                )
+                _fail_job(db, job_id, fencing_token, "Invoice processing timed out.")
+                return f"Job {job_id} failed: soft time limit exceeded."
             except Exception as parse_err:
-                logger.error(f"Invoice parsing failed for Job {job_id}: {str(parse_err)}")
+                logger.error(
+                    f"Invoice parsing failed for Job {job_id} (invoice={job.invoice_id}, "
+                    f"elapsed_s={time.monotonic() - task_start:.2f}): {str(parse_err)}"
+                )
                 sanitized_err = f"Invoice parsing error: {str(parse_err)}"
                 _fail_job(db, job_id, fencing_token, sanitized_err)
                 return f"Job {job_id} failed: parsing error."
@@ -480,7 +511,10 @@ def process_invoice_task(job_id_str: str) -> str:
 
                 # Passo D: Sucesso - Commit único atómico
                 db.commit()
-                logger.info(f"Job {job_id} completed successfully (token={fencing_token}).")
+                logger.info(
+                    f"Job {job_id} (invoice={job.invoice_id}) completed successfully "
+                    f"(token={fencing_token}, duration_s={time.monotonic() - task_start:.2f})."
+                )
                 return f"Job {job_id} completed successfully"
 
             except IntegrityError as ie:

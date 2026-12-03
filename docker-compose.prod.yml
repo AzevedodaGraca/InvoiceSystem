@@ -1,17 +1,19 @@
 # =============================================================================
-# InvoiceSystem Production Docker Compose — Stage 6.3
+# InvoiceSystem Production Docker Compose — Stages 6.3 & 6.4
 # =============================================================================
 # Preserves local development docker-compose.yml untouched.
-# Security model:
+# Security & reliability model:
 #   - ONLY Caddy exposes public ports (80, 443).
 #   - PostgreSQL and Redis are on an internal-only Docker network (NO public ports).
 #   - API and Celery worker run as non-root `appuser` (UID 10001).
 #   - Persistent storage for PostgreSQL, Redis AOF, uploads/, quarantine/, backups/.
 #   - All credentials come from .env (no hardcoded production passwords).
+#   - Resource limits total ~2.38 GB max RAM (recommended VPS: 4 GB RAM, min 2 GB + swap).
+#   - Redis uses `--maxmemory 200mb --maxmemory-policy noeviction` so sessions and
+#     queued Celery jobs are never silently evicted; monitored by `ops_check.py`.
 #
 # Note on APP_ADMIN_PASSWORD_HASH:
-#   Passed into api/worker via `env_file: .env` so literal `$` characters in
-#   Argon2id hashes are never corrupted by Compose variable interpolation.
+#   Passed into api/worker via `env_file: .env` (wrap Argon2id hash in single quotes).
 # =============================================================================
 
 x-logging: &default-logging
@@ -24,6 +26,8 @@ services:
   postgres:
     image: postgres:15.8-alpine
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB is required}
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
@@ -43,12 +47,14 @@ services:
   redis:
     image: redis:7.4-alpine
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     command:
       - "sh"
       - "-c"
-      - "exec redis-server --appendonly yes --appendfsync everysec --requirepass \"$$REDIS_PASSWORD\""
+      - "exec redis-server --appendonly yes --appendfsync everysec --maxmemory 200mb --maxmemory-policy noeviction --requirepass \"$$REDIS_PASSWORD\""
     volumes:
       - redisdata:/data
     networks:
@@ -66,6 +72,8 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
     env_file:
       - .env
     environment:
@@ -102,6 +110,8 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    mem_limit: 1024m
+    cpus: 1.5
     command:
       - "celery"
       - "-A"
@@ -143,6 +153,8 @@ services:
   caddy:
     image: caddy:2.8-alpine
     restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.5
     environment:
       APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN is required}
     ports:

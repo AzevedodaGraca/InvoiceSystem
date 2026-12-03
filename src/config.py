@@ -40,6 +40,12 @@ class Settings(BaseSettings):
     CELERY_TASK_SOFT_TIME_LIMIT: int = 180
     CELERY_TASK_TIME_LIMIT: int = 240
 
+    # Operational Monitoring & Alerting Thresholds (Stage 6.4)
+    OPS_DISK_WARN_PERCENT: int = 80
+    OPS_BACKUP_MAX_AGE_HOURS: int = 36
+    OPS_STALE_PENDING_MINUTES: int = 10
+    ALERT_WEBHOOK_URL: Optional[str] = None
+
     # General Settings
     UPLOAD_DIR: str = "./uploads"
     QUARANTINE_DIR: str = "./quarantine"
