@@ -138,9 +138,20 @@ Safety rules enforced by `cleanup`:
 - **Important Limitations:**
   1. **Local-Only Risk:** Keeping backups only on the same machine protects against accidental deletion or database corruption, **not** against full disk failure, theft, or VPS loss.
   2. **Encryption at Rest Required Before Offsite Upload:** Because invoices contain personal and financial data, never upload unencrypted backups to cloud storage.
-- **Recommended Production Strategy (Stage 6.3 / 6.4):**
-  - Encrypt backup archives before offsite transfer using **age** (passphrase or public-key encryption) or **restic** / **BorgBackup**, storing the decryption key strictly **outside** the server and outside the backup directory (e.g., in your password manager).
-  - Sync encrypted backups daily to an offsite destination (e.g., Backblaze B2, Cloudflare R2, AWS S3, or an encrypted external drive).
+- **Recommended Production Strategy (Stage 6.5B — `age` + `rclone`):**
+  - Generate an `age` keypair on your local Mac (`age-keygen -o ~/invoicesystem_backup_age_key.txt`) and store the private key strictly **outside** the VPS and **outside** `backups/` (e.g., in your password manager).
+  - Encrypt any verified `COMPLETE` Stage 6.2 backup set using only the `age1...` public key:
+    ```bash
+    .venv/bin/python scripts/backup_encrypt.py encrypt --recipient age1<YOUR_PUBLIC_KEY>
+    ```
+    This produces `backups/encrypted/<backup_id>.tar.age` and a `.sha256` sidecar without modifying the original backup set.
+  - Replicate `backups/encrypted/` offsite using `rclone` to Backblaze B2, Cloudflare R2, Hetzner Storage Box, or any S3-compatible bucket.
+  - Test decryption and integrity into an isolated temporary directory on your Mac:
+    ```bash
+    .venv/bin/python scripts/backup_encrypt.py decrypt-verify \
+      --archive <backup_id>.tar.age \
+      --identity ~/invoicesystem_backup_age_key.txt
+    ```
 
 ---
 

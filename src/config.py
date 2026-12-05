@@ -79,22 +79,55 @@ class Settings(BaseSettings):
     def validate_security_config(self) -> None:
         """
         Enforce fail-closed security requirements in production.
-        Raises RuntimeError if required authentication or session secrets are missing or weak.
+        Raises RuntimeError if required authentication or session secrets are missing,
+        malformed, or still set to template placeholder values.
+        Never includes actual secret values in error messages.
         """
         if not self.is_production:
             return
 
-        missing = []
-        if not self.APP_ADMIN_USERNAME or not self.APP_ADMIN_USERNAME.strip():
-            missing.append("APP_ADMIN_USERNAME")
-        if not self.APP_ADMIN_PASSWORD_HASH or not self.APP_ADMIN_PASSWORD_HASH.strip():
-            missing.append("APP_ADMIN_PASSWORD_HASH")
-        if not self.SESSION_SECRET_KEY or len(self.SESSION_SECRET_KEY.strip()) < 32:
-            missing.append("SESSION_SECRET_KEY (must be at least 32 characters)")
+        def _is_placeholder(value: str) -> bool:
+            lower = value.strip().lower()
+            return any(
+                marker in lower
+                for marker in (
+                    "replace_with_",
+                    "your_",
+                    "placeholder",
+                    "changeme",
+                    "change_me",
+                )
+            )
 
-        if missing:
+        issues = []
+
+        username = (self.APP_ADMIN_USERNAME or "").strip()
+        if not username or _is_placeholder(username):
+            issues.append("APP_ADMIN_USERNAME (missing or placeholder)")
+
+        pw_hash = (self.APP_ADMIN_PASSWORD_HASH or "").strip()
+        if not pw_hash or _is_placeholder(pw_hash):
+            issues.append("APP_ADMIN_PASSWORD_HASH (missing or placeholder)")
+        elif not pw_hash.startswith("$argon2id$") or pw_hash.count("$") < 5:
+            issues.append(
+                "APP_ADMIN_PASSWORD_HASH (invalid Argon2id format; wrap in single quotes in .env "
+                "to prevent Docker Compose '$' variable interpolation)"
+            )
+
+        session_secret = (self.SESSION_SECRET_KEY or "").strip()
+        if len(session_secret) < 32 or _is_placeholder(session_secret):
+            issues.append("SESSION_SECRET_KEY (must be at least 32 non-placeholder characters)")
+
+        admin_key = (self.ADMIN_API_KEY or "").strip()
+        if len(admin_key) < 16 or _is_placeholder(admin_key):
+            issues.append("ADMIN_API_KEY (must be at least 16 non-placeholder characters)")
+
+        if int(self.SESSION_TTL_HOURS) < 1:
+            issues.append("SESSION_TTL_HOURS (must be >= 1)")
+
+        if issues:
             raise RuntimeError(
-                f"Production security configuration incomplete. Missing or invalid: {', '.join(missing)}"
+                f"Production security configuration invalid. Fix: {'; '.join(issues)}"
             )
 
 
