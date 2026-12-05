@@ -20,7 +20,6 @@ from src.config import settings
 from src.database.models import Invoice, Job, JobStatus
 from src.database.session import AsyncSessionLocal, SessionLocal, async_engine
 from src.main import app
-from src.worker.tasks import process_invoice_task
 
 
 def generate_invoice_pdf(
@@ -160,82 +159,6 @@ class TestAdvisoryLockFailureSafety(unittest.IsolatedAsyncioTestCase):
         # 3. Verify file was deleted from disk
         upload_path = os.path.join(settings.UPLOAD_DIR, filename)
         self.assertFalse(os.path.exists(upload_path), "Uploaded file should be removed on lock failure!")
-
-    async def test_02_async_celery_task_lock_failure_fail_closed(self):
-        """
-        Test that an advisory lock failure during Celery async task execution:
-        - Transaction is rolled back
-        - Job status transitions to FAILED
-        - Error message is 'Database concurrency lock failure.'
-        - Job is NOT marked COMPLETED and NOT classified as duplicate
-        - No invoice is modified or persisted
-        - Manual retry via /jobs/{id}/retry is allowed and transitions job to PENDING
-        """
-        uid = uuid.uuid4().hex[:6].upper()
-        inv_num = f"LF-ASYNC-{uid}"
-        company = "Lock Fail Async Corp"
-        vat = "NL888000222B01"
-
-        pdf_bytes = generate_invoice_pdf(company, vat, inv_num, "450,00")
-        filename = f"lockfail_async_{uid}.pdf"
-
-        # 1. Dispatch asynchronous upload
-        async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
-            with patch("src.api.router.process_invoice_task.delay"):
-                resp = await ac.post(
-                    "/api/v1/upload-invoice?async_process=true",
-                    files={"file": (filename, pdf_bytes, "application/pdf")},
-                )
-            self.assertEqual(resp.status_code, 202)
-            job_id = resp.json()["job_id"]
-            stored_filename = resp.json()["filename"]
-            self._track_job(job_id)
-            self._track_file(stored_filename)
-
-        # 2. Execute Celery task with simulated advisory lock failure
-        original_sync_execute = Session.execute
-
-        def failing_sync_execute(session_self, statement, *args, **kwargs):
-            if "pg_advisory_xact_lock" in str(statement):
-                raise RuntimeError("Simulated Celery advisory lock failure in PostgreSQL")
-            return original_sync_execute(session_self, statement, *args, **kwargs)
-
-        with patch.object(Session, "execute", new=failing_sync_execute):
-            result = process_invoice_task(str(job_id))
-
-        self.assertIn("failed: advisory lock error", result)
-
-        # 3. Verify job state in database
-        async with AsyncSessionLocal() as session:
-            job = await session.get(Job, uuid.UUID(job_id))
-            self.assertIsNotNone(job)
-            self.assertEqual(job.status, JobStatus.FAILED, "Job must be in FAILED status")
-            self.assertIn("Database concurrency lock failure", job.error_message or "")
-            self.assertNotIn("DUPLICATE", job.error_message or "", "Must not be classified as duplicate")
-            self.assertIsNone(job.lease_expires_at, "Lease must be cleared on failure")
-
-            # Check that placeholder invoice was NOT updated with extracted data
-            if job.invoice_id:
-                self._track_invoice(job.invoice_id)
-                placeholder_inv = await session.get(Invoice, job.invoice_id)
-                self.assertIsNotNone(placeholder_inv)
-                self.assertIsNone(placeholder_inv.total_amount, "Placeholder invoice should not have extracted total amount")
-
-        # 4. Verify that manual retry is permitted for this FAILED job
-        async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
-            with patch("src.api.router.process_invoice_task.delay"):
-                retry_resp = await ac.post(f"/api/v1/jobs/{job_id}/retry")
-            self.assertEqual(
-                retry_resp.status_code,
-                200,
-                f"Failed job should be retriable, got {retry_resp.status_code}: {retry_resp.text}",
-            )
-            self.assertEqual(retry_resp.json()["status"], "PENDING")
-
-        # 5. Verify database reflects PENDING status after manual retry
-        async with AsyncSessionLocal() as session:
-            job_after = await session.get(Job, uuid.UUID(job_id))
-            self.assertEqual(job_after.status, JobStatus.PENDING)
 
     async def test_03_multi_lock_second_key_failure_rolls_back_cleanly(self):
         """

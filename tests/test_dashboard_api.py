@@ -270,11 +270,11 @@ class TestDashboardAndBackendSupport(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="val-other-currencies-list"', html)
         self.assertIn('id="dashboard-recent-table"', html)
 
-        # 3. Upload Section
+        # 3. Upload Section (Portfolio Edition: synchronous only, no async checkbox)
         self.assertIn('id="view-upload"', html)
         self.assertIn('id="upload-dropzone"', html)
         self.assertIn('id="pdf-file-input"', html)
-        self.assertIn('id="chk-async-process"', html)
+        self.assertNotIn('id="chk-async-process"', html)
         self.assertIn('id="btn-submit-upload"', html)
         self.assertIn('id="tracking-card"', html)
 

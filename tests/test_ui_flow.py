@@ -70,60 +70,41 @@ class TestUIFlowAndAPIInteractions(unittest.IsolatedAsyncioTestCase):
 
         await async_engine.dispose()
 
-    async def test_01_upload_async_and_job_status_polling(self):
+    async def test_01_upload_sync_flow_and_async_rejection(self):
         """
-        Simulates the frontend upload flow:
-        1. POST /upload-invoice?async_process=true
-        2. Receive 202 Accepted + job_id
-        3. Poll GET /jobs/{job_id} until processed
+        Simulates the Portfolio Edition synchronous frontend upload flow:
+        1. POST /upload-invoice?async_process=true is explicitly rejected (400)
+        2. POST /upload-invoice?async_process=false processes synchronously (201)
         """
         tag = uuid.uuid4().hex[:6]
         pdf_bytes = generate_test_pdf(f"UI-FLOW-{tag}")
 
-        with patch("src.worker.tasks.process_invoice_task.delay") as mock_delay:
-            mock_delay.return_value = None
+        async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
+            async_resp = await ac.post(
+                "/api/v1/upload-invoice?async_process=true",
+                files={"file": (f"invoice_{tag}.pdf", pdf_bytes, "application/pdf")},
+            )
+            self.assertEqual(async_resp.status_code, 400)
 
-            async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
-                resp = await ac.post(
-                    "/api/v1/upload-invoice?async_process=true",
-                    files={"file": (f"invoice_{tag}.pdf", pdf_bytes, "application/pdf")},
-                )
+            sync_resp = await ac.post(
+                "/api/v1/upload-invoice?async_process=false",
+                files={"file": (f"invoice_{tag}.pdf", pdf_bytes, "application/pdf")},
+            )
 
-            self.assertEqual(resp.status_code, 202)
-            data = resp.json()
-            self.assertIn("job_id", data)
-            self.assertIn("invoice", data)
+        self.assertEqual(sync_resp.status_code, 201)
+        data = sync_resp.json()
+        self.assertIn("invoice", data)
+        inv_id = uuid.UUID(data["invoice"]["id"])
+        self.created_invoice_ids.append(inv_id)
+        self.created_files.append(os.path.join(settings.UPLOAD_DIR, data["filename"]))
 
-            job_id = uuid.UUID(data["job_id"])
-            inv_id = uuid.UUID(data["invoice"]["id"])
-            self.created_job_ids.append(job_id)
-            self.created_invoice_ids.append(inv_id)
-            self.created_files.append(os.path.join(settings.UPLOAD_DIR, data["filename"]))
-
-            # Polling GET /jobs/{job_id} as done by startJobPolling in app.js
-            async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
-                job_resp = await ac.get(f"/api/v1/jobs/{job_id}")
-
-            self.assertEqual(job_resp.status_code, 200)
-            job_data = job_resp.json()
-            self.assertEqual(job_data["status"], "PENDING")
-            self.assertEqual(job_data["retry_count"], 0)
-            self.assertIsNone(job_data["error_message"])
-
-    async def test_02_failed_job_retry_flow(self):
+    async def test_02_job_retry_disabled_in_portfolio_edition(self):
         """
-        Simulates UI retry flow on FAILED job:
-        1. Job is in FAILED state.
-        2. User clicks 'Tentar Novamente (Retry)' -> POST /jobs/{job_id}/retry.
-        3. Job transitions to PENDING and error is cleared.
+        Verifies POST /jobs/{job_id}/retry returns 501 Not Implemented in Portfolio Edition
+        while historical GET /jobs/{job_id} remains readable.
         """
         tag = uuid.uuid4().hex[:6]
         filename = f"failed_inv_{tag}.pdf"
-        file_path = os.path.join(settings.UPLOAD_DIR, filename)
-
-        with open(file_path, "wb") as f:
-            f.write(generate_test_pdf())
-        self.created_files.append(file_path)
 
         async with AsyncSessionLocal() as session:
             inv = Invoice(
@@ -139,7 +120,7 @@ class TestUIFlowAndAPIInteractions(unittest.IsolatedAsyncioTestCase):
 
             job = Job(
                 status=JobStatus.FAILED,
-                error_message="Simulated OCR engine timeout",
+                error_message="Historical failure",
                 retry_count=1,
                 invoice_id=inv.id,
             )
@@ -148,17 +129,13 @@ class TestUIFlowAndAPIInteractions(unittest.IsolatedAsyncioTestCase):
             await session.refresh(job)
             self.created_job_ids.append(job.id)
 
-        with patch("src.worker.tasks.process_invoice_task.delay") as mock_delay:
-            mock_delay.return_value = None
+        async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
+            retry_resp = await ac.post(f"/api/v1/jobs/{job.id}/retry")
+            get_resp = await ac.get(f"/api/v1/jobs/{job.id}")
 
-            async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
-                retry_resp = await ac.post(f"/api/v1/jobs/{job.id}/retry")
-
-            self.assertEqual(retry_resp.status_code, 200)
-            data = retry_resp.json()
-            self.assertEqual(data["status"], "PENDING")
-            self.assertIsNone(data["error_message"])
-            self.assertIsNone(data["lease_expires_at"])
+        self.assertEqual(retry_resp.status_code, 501)
+        self.assertEqual(get_resp.status_code, 200)
+        self.assertEqual(get_resp.json()["status"], "FAILED")
 
     async def test_03_invoices_search_and_pagination_flow(self):
         """

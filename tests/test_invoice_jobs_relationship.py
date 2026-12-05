@@ -22,7 +22,6 @@ from src.config import settings
 from src.database.models import Invoice, Job, JobStatus
 from src.database.session import AsyncSessionLocal, SessionLocal, async_engine
 from src.main import app
-from src.worker.tasks import process_invoice_task
 
 
 def generate_invoice_pdf(
@@ -308,113 +307,6 @@ class TestInvoiceJobsRelationship(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(j2_check, "Historical Job 2 must be preserved!")
             self.assertIsNone(j1_check.invoice_id, "Job 1 invoice_id must be NULL")
             self.assertIsNone(j2_check.invoice_id, "Job 2 invoice_id must be NULL")
-
-    async def test_07_duplicate_async_processing_preserves_job_tracking_and_no_warning(self):
-        """7. Asynchronous duplicate processing creates canonical + duplicate job with zero SAWarning."""
-        uid = uuid.uuid4().hex[:6].upper()
-        inv_num = f"NO-WARN-{uid}"
-        company = "Zero Warning B.V."
-        vat = "NL555555555B01"
-
-        pdf1 = generate_invoice_pdf(company, vat, inv_num, "320,00")
-        pdf2 = generate_invoice_pdf(company, vat, inv_num, "320,00")
-
-        # 1. Create canonical invoice
-        async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
-            resp1 = await ac.post(
-                "/api/v1/upload-invoice",
-                files={"file": (f"can_{uid}.pdf", pdf1, "application/pdf")},
-            )
-            self.assertEqual(resp1.status_code, 201)
-            canonical = resp1.json()["invoice"]
-            c_id = uuid.UUID(canonical["id"])
-            self._track_invoice(c_id)
-            self._track_file(canonical["stored_filename"])
-
-            # 2. Upload duplicate async
-            with patch("src.api.router.process_invoice_task.delay"):
-                resp2 = await ac.post(
-                    "/api/v1/upload-invoice?async_process=true",
-                    files={"file": (f"dup_{uid}.pdf", pdf2, "application/pdf")},
-                )
-            self.assertEqual(resp2.status_code, 202)
-            dup_job_id = resp2.json()["job_id"]
-            self._track_job(dup_job_id)
-            self._track_file(resp2.json()["filename"])
-
-        # 3. Process the Celery task and verify NO SAWarning is emitted
-        with warnings.catch_warnings(record=True) as captured_warnings:
-            warnings.simplefilter("always")
-            task_result = process_invoice_task(str(dup_job_id))
-
-        sa_warnings = [
-            w for w in captured_warnings
-            if issubclass(w.category, SAWarning) and "uselist=False" in str(w.message)
-        ]
-        self.assertEqual(
-            len(sa_warnings),
-            0,
-            f"Expected 0 uselist=False SAWarning, but got: {[str(w.message) for w in sa_warnings]}",
-        )
-        self.assertIn("duplicate of invoice", task_result)
-
-        # 4. Verify canonical invoice now has the duplicate job in its jobs collection
-        async with AsyncSessionLocal() as session:
-            stmt = select(Invoice).options(selectinload(Invoice.jobs)).where(Invoice.id == c_id)
-            res = (await session.execute(stmt)).scalar_one()
-            job_ids = [j.id for j in res.jobs]
-            self.assertIn(uuid.UUID(dup_job_id), job_ids)
-
-    async def test_08_retry_and_lease_behavior_unaffected(self):
-        """8. Retrying a failed job preserves its relationship and increments retry count."""
-        uid = uuid.uuid4().hex[:6].upper()
-        dummy_filename = f"retry_test_{uid}.pdf"
-        dummy_path = os.path.join(settings.UPLOAD_DIR, dummy_filename)
-        with open(dummy_path, "wb") as f:
-            f.write(b"%PDF-1.4 dummy pdf content for retry test")
-        self._track_file(dummy_filename)
-
-        async with AsyncSessionLocal() as session:
-            inv = Invoice(
-                company_name="Retry Test B.V.",
-                invoice_number=f"RETRY-{uid}",
-                stored_filename=dummy_filename,
-                original_filename=f"orig_{dummy_filename}",
-                total_amount=Decimal("410.00"),
-                currency="EUR",
-            )
-            session.add(inv)
-            await session.flush()
-            inv_id = inv.id
-            self._track_invoice(inv_id)
-
-            failed_job = Job(
-                status=JobStatus.FAILED,
-                error_message="Simulated temporary failure",
-                retry_count=1,
-                invoice_id=inv_id,
-            )
-            session.add(failed_job)
-            await session.commit()
-            job_id = failed_job.id
-            self._track_job(job_id)
-
-        # Trigger retry via API endpoint
-        async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
-            with patch("src.api.router.process_invoice_task.delay"):
-                retry_resp = await ac.post(f"/api/v1/jobs/{job_id}/retry")
-
-        self.assertEqual(retry_resp.status_code, 200)
-        data = retry_resp.json()
-        self.assertEqual(data["status"], "PENDING")
-        self.assertEqual(data["retry_count"], 1)
-
-        # Check DB state
-        async with AsyncSessionLocal() as session:
-            job_after = await session.get(Job, job_id)
-            self.assertEqual(job_after.status, JobStatus.PENDING)
-            self.assertEqual(job_after.retry_count, 1)
-            self.assertEqual(job_after.invoice_id, inv_id)
 
 
 if __name__ == "__main__":

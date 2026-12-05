@@ -151,15 +151,15 @@ export async function getInvoiceDetails(invoiceId) {
 }
 
 /**
- * 4. Upload Invoice PDF
- * Calls POST /api/v1/upload-invoice?async_process=true|false
+ * 4. Upload Invoice PDF (Portfolio Edition: Synchronous Only)
+ * Calls POST /api/v1/upload-invoice?async_process=false
  */
-export async function uploadInvoice(file, asyncProcess = true) {
+export async function uploadInvoice(file) {
   if (!file) throw new Error("No file provided for upload.");
   const formData = new FormData();
   formData.append('file', file);
 
-  const url = `${API_BASE}/upload-invoice?async_process=${asyncProcess ? 'true' : 'false'}`;
+  const url = `${API_BASE}/upload-invoice?async_process=false`;
   const response = await fetch(url, {
     method: 'POST',
     credentials: 'same-origin',

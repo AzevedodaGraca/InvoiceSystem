@@ -13,7 +13,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import anyio
-import redis
 from sqlalchemy import text as sa_text
 
 from src.api.router import admin_router, auth_router, router
@@ -78,7 +77,7 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
     # 2. Initialize FastAPI (disable interactive docs in production)
     application = FastAPI(
         title="Automated Invoice Processing API",
-        description="Private single-user asynchronous API for parsing PDF invoices and extracting structured data.",
+        description="Portfolio Edition synchronous API for parsing PDF invoices and extracting structured data.",
         version="1.0.0",
         docs_url=None if cfg.is_production else "/docs",
         redoc_url=None if cfg.is_production else "/redoc",
@@ -194,12 +193,11 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
     @application.get("/ready", tags=["Health"])
     async def readiness_check():
         """
-        Readiness probe verifying PostgreSQL connectivity, Redis connectivity,
-        and upload directory writability without exposing sensitive details.
+        Readiness probe verifying PostgreSQL connectivity and configured storage
+        backend health without exposing sensitive details (zero Redis dependency).
         """
         checks = {
             "database": "error",
-            "redis": "error",
             "storage": "error",
         }
 
@@ -211,22 +209,7 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
         except Exception as exc:
             logger.error(f"Readiness check failed (database): {type(exc).__name__}")
 
-        # 2. Redis check
-        def _ping_redis() -> bool:
-            client = redis.from_url(
-                cfg.CELERY_BROKER_URL,
-                socket_connect_timeout=2,
-                socket_timeout=2,
-            )
-            return bool(client.ping())
-
-        try:
-            if await anyio.to_thread.run_sync(_ping_redis):
-                checks["redis"] = "ok"
-        except Exception as exc:
-            logger.error(f"Readiness check failed (redis): {type(exc).__name__}")
-
-        # 3. Upload storage check (supports both local and Supabase Storage backends)
+        # 2. Upload storage check (supports both local and Supabase Storage backends)
         try:
             from src.services.storage_service import get_storage_service
 

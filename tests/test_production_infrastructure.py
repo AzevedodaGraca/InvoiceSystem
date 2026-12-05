@@ -1,6 +1,4 @@
 import os
-import shutil
-import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -16,14 +14,13 @@ from src.config import settings
 from src.database.session import async_engine
 from src.main import app
 from src.services.pdf_service import PDFService
-from src.worker.celery_app import celery_app
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
-class TestProductionInfrastructure(unittest.IsolatedAsyncioTestCase):
+class TestPortfolioInfrastructure(unittest.IsolatedAsyncioTestCase):
     """
-    Stage 6.3 — Production Infrastructure, Health Probes, Celery/OCR Limits & Compose Validation Tests.
+    Portfolio Edition — Infrastructure, Health Probes, OCR Limits & Render Dockerfile Validation.
     """
 
     async def asyncSetUp(self):
@@ -31,10 +28,6 @@ class TestProductionInfrastructure(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await async_engine.dispose()
-
-    # -------------------------------------------------------------------------
-    # 1. Health & Readiness Endpoints
-    # -------------------------------------------------------------------------
 
     async def test_01_health_liveness_unauthenticated_and_safe(self):
         app.dependency_overrides.pop(require_authenticated_user, None)
@@ -50,35 +43,22 @@ class TestProductionInfrastructure(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok_resp.status_code, 200)
         ok_data = ok_resp.json()
         self.assertEqual(ok_data["status"], "ready")
-        self.assertEqual(ok_data["checks"]["database"], "ok")
-        self.assertEqual(ok_data["checks"]["redis"], "ok")
-        self.assertEqual(ok_data["checks"]["storage"], "ok")
+        self.assertEqual(ok_data["checks"], {"database": "ok", "storage": "ok"})
+        self.assertNotIn("redis", ok_data["checks"])
 
-        # Simulated Redis outage -> HTTP 503 degraded, no secret/URL leaked
-        with patch("src.main.redis.from_url", side_effect=ConnectionError("redis://:secretpass@redis:6379/0 refused")):
+        # Simulated storage outage -> HTTP 503 degraded, no secret leaked
+        fake_storage = MagicMock()
+        fake_storage.health_check.side_effect = RuntimeError("secret_service_role_key_12345 failed")
+        with patch("src.services.storage_service.get_storage_service", return_value=fake_storage):
             async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
                 deg_resp = await ac.get("/ready")
         self.assertEqual(deg_resp.status_code, 503)
         deg_data = deg_resp.json()
         self.assertEqual(deg_data["status"], "degraded")
-        self.assertEqual(deg_data["checks"]["redis"], "error")
-        self.assertNotIn("secretpass", deg_resp.text)
+        self.assertEqual(deg_data["checks"]["storage"], "error")
+        self.assertNotIn("secret_service_role_key_12345", deg_resp.text)
 
-    # -------------------------------------------------------------------------
-    # 2. Celery & OCR Resource Limits
-    # -------------------------------------------------------------------------
-
-    def test_03_celery_production_reliability_settings(self):
-        conf = celery_app.conf
-        self.assertTrue(conf.task_acks_late)
-        self.assertTrue(conf.task_reject_on_worker_lost)
-        self.assertEqual(conf.worker_prefetch_multiplier, 1)
-        self.assertEqual(conf.worker_max_tasks_per_child, 50)
-        self.assertTrue(conf.broker_connection_retry_on_startup)
-        self.assertGreater(conf.task_soft_time_limit, 0)
-        self.assertGreater(conf.task_time_limit, conf.task_soft_time_limit)
-
-    def test_04_ocr_enforces_page_and_dpi_limits(self):
+    def test_03_ocr_enforces_page_and_dpi_limits(self):
         fake_image = MagicMock()
         with patch("os.path.exists", return_value=True), \
              patch("src.services.pdf_service.pdfplumber.open", side_effect=Exception("force ocr")), \
@@ -96,68 +76,30 @@ class TestProductionInfrastructure(unittest.IsolatedAsyncioTestCase):
             last_page=settings.OCR_MAX_PAGES,
         )
 
-    # -------------------------------------------------------------------------
-    # 3. Docker Compose, Dockerfile & Caddyfile Validation
-    # -------------------------------------------------------------------------
-
-    def test_05_docker_compose_prod_and_dev_config_valid(self):
-        if not shutil.which("docker"):
-            self.skipTest("Docker CLI not installed in test environment")
-
-        prod_proc = subprocess.run(
-            [
-                "docker", "compose",
-                "-f", str(PROJECT_ROOT / "docker-compose.prod.yml"),
-                "--env-file", str(PROJECT_ROOT / ".env.example"),
-                "config",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(
-            prod_proc.returncode,
-            0,
-            f"docker-compose.prod.yml validation failed: {prod_proc.stderr}",
-        )
-        rendered = prod_proc.stdout
-        # Verify required services exist
-        for svc in ("postgres:", "redis:", "api:", "worker:", "caddy:"):
-            self.assertIn(svc, rendered)
-        # Verify internal backend network and Redis AOF + password
-        self.assertIn("internal: true", rendered)
-        self.assertIn("--appendonly yes", rendered)
-        self.assertIn("--requirepass", rendered)
-        # Verify dev compose remains valid
-        dev_proc = subprocess.run(
-            [
-                "docker", "compose",
-                "-f", str(PROJECT_ROOT / "docker-compose.yml"),
-                "--env-file", str(PROJECT_ROOT / ".env.example"),
-                "config", "-q",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(dev_proc.returncode, 0, f"dev docker-compose.yml invalid: {dev_proc.stderr}")
-
-    def test_06_dockerfile_and_caddyfile_security_baseline(self):
+    def test_04_dockerfile_render_free_and_security_baseline(self):
         dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("AS builder", dockerfile)
         self.assertIn("AS runtime", dockerfile)
         self.assertIn("USER appuser", dockerfile)
         self.assertIn("HEALTHCHECK", dockerfile)
+        self.assertIn("tesseract-ocr", dockerfile)
+        self.assertIn("poppler-utils", dockerfile)
+        self.assertIn("${PORT:-8000}", dockerfile)
+        self.assertIn("--workers 1", dockerfile)
+        self.assertIn(
+            "--forwarded-allow-ips=127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+            dockerfile,
+        )
+        self.assertNotIn("--forwarded-allow-ips=*", dockerfile)
+        self.assertNotIn("celery", dockerfile.lower())
+        self.assertNotIn("redis", dockerfile.lower())
 
-        caddyfile = (PROJECT_ROOT / "Caddyfile").read_text(encoding="utf-8")
-        self.assertIn("{$APP_DOMAIN}", caddyfile)
-        self.assertIn("max_size 12MB", caddyfile)
-        self.assertIn("reverse_proxy api:8000", caddyfile)
-
-        prod_compose = (PROJECT_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8")
-        # Ensure postgres and redis sections do not expose ports publicly
-        pg_section = prod_compose.split("  postgres:")[1].split("  redis:")[0]
-        redis_section = prod_compose.split("  redis:")[1].split("  api:")[0]
-        self.assertNotIn("ports:", pg_section)
-        self.assertNotIn("ports:", redis_section)
+    def test_05_requirements_exclude_redis_celery_requests_and_gemini(self):
+        reqs = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        for removed in ("celery", "redis", "requests", "google-generativeai"):
+            self.assertNotIn(removed, reqs)
+        for required in ("fastapi", "uvicorn", "sqlalchemy", "asyncpg", "psycopg", "httpx", "argon2-cffi", "pytesseract"):
+            self.assertIn(required, reqs)
 
 
 if __name__ == "__main__":

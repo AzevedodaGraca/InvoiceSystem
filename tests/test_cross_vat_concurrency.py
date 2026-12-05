@@ -23,7 +23,6 @@ from src.services.deduplication_service import (
     compute_invoice_lock_key,
     compute_invoice_lock_keys,
 )
-from src.worker.tasks import process_invoice_task
 
 
 def generate_invoice_pdf(
@@ -255,68 +254,6 @@ class TestCrossVATConcurrencySafety(unittest.IsolatedAsyncioTestCase):
             stmt = select(Invoice).where(Invoice.invoice_number == inv_num)
             rows = (await session.execute(stmt)).scalars().all()
             self.assertEqual(len(rows), 2, "Both distinct supplier invoices must be persisted!")
-
-    async def test_05_cross_vat_celery_async_concurrency(self):
-        """
-        Scenario 5: Two Celery asynchronous background jobs processing cross-VAT uploads concurrently.
-        Both jobs serialize on the company lock; one completes as the canonical invoice,
-        the other completes as duplicate (is_duplicate=True, placeholder deleted, duplicate PDF cleaned up).
-        """
-        uid = uuid.uuid4().hex[:6].upper()
-        inv_num = f"ASYNC-CONC-{uid}"
-        company = "Async Cross Corp"
-        vat = "NL333333333B01"
-
-        pdfA = generate_invoice_pdf(company, vat, inv_num, "300,00", comment="Async with VAT")
-        pdfB = generate_invoice_pdf(company, "", inv_num, "300,00", comment="Async no VAT")
-
-        async with AsyncClient(transport=self.transport, base_url="http://test") as ac:
-            # Dispatch both asynchronously (bypassing Celery broker enqueue)
-            with patch("src.api.router.process_invoice_task.delay"):
-                respA = await ac.post("/api/v1/upload-invoice?async_process=true", files={"file": (f"asyncA_{uid}.pdf", pdfA, "application/pdf")})
-                respB = await ac.post("/api/v1/upload-invoice?async_process=true", files={"file": (f"asyncB_{uid}.pdf", pdfB, "application/pdf")})
-
-            self.assertEqual(respA.status_code, 202)
-            self.assertEqual(respB.status_code, 202)
-
-            job_id_A = respA.json()["job_id"]
-            job_id_B = respB.json()["job_id"]
-            self._track_job(job_id_A)
-            self._track_job(job_id_B)
-            self._track_file(respA.json()["filename"])
-            self._track_file(respB.json()["filename"])
-
-        # Execute both Celery tasks concurrently using a ThreadPoolExecutor
-        loop = asyncio.get_running_loop()
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            futA = loop.run_in_executor(executor, process_invoice_task, str(job_id_A))
-            futB = loop.run_in_executor(executor, process_invoice_task, str(job_id_B))
-            results = await asyncio.gather(futA, futB)
-
-        # One should complete successfully as new, one as duplicate
-        has_new = any("completed successfully" in r for r in results)
-        has_dup = any("duplicate of invoice" in r for r in results)
-        self.assertTrue(has_new, f"One job should complete normally, got: {results}")
-        self.assertTrue(has_dup, f"One job should resolve as duplicate, got: {results}")
-
-        # Check database: exactly 1 invoice persisted
-        async with AsyncSessionLocal() as session:
-            stmt = select(Invoice).where(Invoice.invoice_number == inv_num)
-            rows = (await session.execute(stmt)).scalars().all()
-            self.assertEqual(len(rows), 1, "Only 1 invoice should remain in DB (placeholder deleted)!")
-            canonical_id = rows[0].id
-            self._track_invoice(canonical_id)
-
-            # Both jobs must have status COMPLETED
-            jobA = await session.get(Job, uuid.UUID(job_id_A))
-            jobB = await session.get(Job, uuid.UUID(job_id_B))
-            self.assertEqual(jobA.status, JobStatus.COMPLETED)
-            self.assertEqual(jobB.status, JobStatus.COMPLETED)
-
-            # One job has error_message=None, one has DUPLICATE
-            errs = [jobA.error_message, jobB.error_message]
-            self.assertTrue(any(e is None for e in errs))
-            self.assertTrue(any(e and "DUPLICATE:" in e for e in errs))
 
     def test_06_compute_invoice_lock_keys_deterministic_order(self):
         """

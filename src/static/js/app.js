@@ -603,59 +603,62 @@ function setupUploadHandlers() {
     });
   }
 
-  // Submit button
+  // Submit button (Portfolio Edition: synchronous OCR & extraction)
   if (btnSubmit) {
     btnSubmit.addEventListener('click', async () => {
       if (!state.currentFile) return;
 
-      const isAsync = chkAsync ? chkAsync.checked : true;
       btnSubmit.disabled = true;
       const originalText = btnSubmit.querySelector('span')?.textContent;
       if (btnSubmit.querySelector('span')) {
-        btnSubmit.querySelector('span').textContent = 'Uploading file...';
+        btnSubmit.querySelector('span').textContent = 'Running OCR & extracting data...';
       }
 
-      // Hide previous results
+      // Show live synchronous processing feedback immediately
       const trackingCard = document.getElementById('tracking-card');
       const resultBox = document.getElementById('tracking-result-box');
+      const statusSubtitle = document.getElementById('tracking-job-id');
+      if (trackingCard) trackingCard.style.display = 'flex';
+      if (statusSubtitle) {
+        statusSubtitle.textContent = 'Running OCR and structured invoice extraction — please wait...';
+      }
+      updateTrackingUI('PROCESSING');
       if (resultBox) {
         resultBox.style.display = 'none';
         resultBox.innerHTML = '';
       }
 
       try {
-        const uploadResult = await api.uploadInvoice(state.currentFile, isAsync);
+        const uploadResult = await api.uploadInvoice(state.currentFile);
 
         if (btnSubmit.querySelector('span') && originalText) {
           btnSubmit.querySelector('span').textContent = originalText;
         }
 
-        if (isAsync && uploadResult.job_id) {
-          // Asynchronous Flow: Display Tracking Card & start Polling
-          if (trackingCard) trackingCard.style.display = 'flex';
-          const jobIdEl = document.getElementById('tracking-job-id');
-          if (jobIdEl) jobIdEl.textContent = `Job ID: ${uploadResult.job_id}`;
-          
-          updateTrackingUI('PENDING');
-          startJobPolling(uploadResult.job_id);
-        } else {
-          // Synchronous Flow: Finished immediately
-          if (trackingCard) trackingCard.style.display = 'flex';
-          updateTrackingUI('COMPLETED');
-          showUploadSuccess(uploadResult.invoice || { original_filename: state.currentFile.name });
-          btnSubmit.disabled = false;
-          loadDashboard();
+        if (statusSubtitle) {
+          statusSubtitle.textContent = 'Synchronous OCR & Extraction Pipeline';
+        }
+        updateTrackingUI('COMPLETED');
+        showUploadSuccess(uploadResult.invoice || { original_filename: state.currentFile.name });
+        btnSubmit.disabled = false;
+        loadDashboard();
+        if (typeof loadInvoices === 'function') {
+          loadInvoices();
         }
       } catch (err) {
         if (btnSubmit.querySelector('span') && originalText) {
           btnSubmit.querySelector('span').textContent = originalText;
         }
         btnSubmit.disabled = false;
+        if (statusSubtitle) {
+          statusSubtitle.textContent = 'Synchronous OCR & Extraction Pipeline';
+        }
         if (err.status === 409 && err.data && (err.data.existing_invoice || err.data.status === 'duplicate')) {
           if (trackingCard) trackingCard.style.display = 'flex';
           updateTrackingUI('COMPLETED', 'DUPLICATE: This invoice is already registered.');
           showDuplicateNotice(err.data.existing_invoice, err.data.message || 'Invoice already registered');
         } else {
+          updateTrackingUI('FAILED', err.message || 'Failed to process file upload.');
           showUploadError(err.message || 'Failed to process file upload.');
         }
       }

@@ -7,7 +7,7 @@ class Settings(BaseSettings):
     # Environment Mode: "development" or "production"
     APP_ENV: str = "development"
 
-    # Database Settings
+    # Database Settings (PostgreSQL / Supabase)
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5433/invoice_db"
     SYNC_DATABASE_URL: str = "postgresql+psycopg://postgres:postgres@localhost:5433/invoice_db"
     DB_POOL_SIZE: int = 10
@@ -15,36 +15,31 @@ class Settings(BaseSettings):
     DB_SSL_MODE: Optional[str] = None
     DB_STATEMENT_CACHE_SIZE: Optional[int] = None
 
-    # Celery & Redis Settings
-    CELERY_BROKER_URL: str = "redis://localhost:6380/0"
-    CELERY_RESULT_BACKEND: str = "redis://localhost:6380/0"
+    # Execution Mode (Portfolio Edition: strictly synchronous, zero Redis/Celery)
+    ASYNC_PROCESSING_ENABLED: bool = False
 
-    # Gemini Settings
-    GEMINI_API_KEY: str = "PLACEHOLDER_REQUIRED"
-
-    # Admin API Security Key (for operational endpoints like /jobs/recover-stale)
+    # Admin API Security Key (for operational endpoints like /ops/status)
     ADMIN_API_KEY: Optional[str] = None
 
-    # Single-User Authentication & Session Settings (Stage 6.1)
+    # Single-User Authentication & Signed Session Settings (Portfolio Phase 3B)
     APP_ADMIN_USERNAME: Optional[str] = None
     APP_ADMIN_PASSWORD_HASH: Optional[str] = None
+    SESSION_BACKEND: str = "signed"
     SESSION_SECRET_KEY: Optional[str] = None
-    SESSION_TTL_HOURS: int = 24
+    SESSION_TTL_HOURS: int = 12
 
-    # Login Rate Limiting (Redis-backed, per client IP)
+    # Login Rate Limiting (in-memory, bounded, per client IP)
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 5
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 300
 
     # CORS Settings (comma-separated explicit origins; empty = same-origin only)
     CORS_ORIGINS: str = ""
 
-    # OCR & Celery Resource Limits (Stage 6.3)
+    # OCR Resource Limits
     OCR_MAX_PAGES: int = 20
     OCR_DPI: int = 200
-    CELERY_TASK_SOFT_TIME_LIMIT: int = 180
-    CELERY_TASK_TIME_LIMIT: int = 240
 
-    # Operational Monitoring & Alerting Thresholds (Stage 6.4)
+    # Operational Monitoring & Alerting Thresholds
     OPS_DISK_WARN_PERCENT: int = 80
     OPS_BACKUP_MAX_AGE_HOURS: int = 36
     OPS_STALE_PENDING_MINUTES: int = 10
@@ -91,6 +86,10 @@ class Settings(BaseSettings):
     @property
     def storage_backend_normalized(self) -> str:
         return (self.STORAGE_BACKEND or "local").strip().lower()
+
+    @property
+    def session_backend_normalized(self) -> str:
+        return (self.SESSION_BACKEND or "signed").strip().lower()
 
     @staticmethod
     def _is_placeholder(value: str) -> bool:
@@ -162,6 +161,9 @@ class Settings(BaseSettings):
 
         issues = []
 
+        if self.session_backend_normalized != "signed":
+            issues.append("SESSION_BACKEND (Portfolio Edition requires 'signed')")
+
         username = (self.APP_ADMIN_USERNAME or "").strip()
         if not username or self._is_placeholder(username):
             issues.append("APP_ADMIN_USERNAME (missing or placeholder)")
@@ -172,7 +174,7 @@ class Settings(BaseSettings):
         elif not pw_hash.startswith("$argon2id$") or pw_hash.count("$") < 5:
             issues.append(
                 "APP_ADMIN_PASSWORD_HASH (invalid Argon2id format; wrap in single quotes in .env "
-                "to prevent Docker Compose '$' variable interpolation)"
+                "to prevent '$' variable interpolation)"
             )
 
         session_secret = (self.SESSION_SECRET_KEY or "").strip()

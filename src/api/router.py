@@ -36,8 +36,7 @@ from src.api.schemas import (
 )
 from src.config import settings
 from src.database.models import Invoice, Job, JobStatus
-from src.database.session import get_db, get_sync_db
-from src.worker.tasks import process_invoice_task, recover_stale_jobs
+from src.database.session import get_db
 from src.services.auth_service import (
     SESSION_COOKIE_NAME,
     AuthConfigurationError,
@@ -290,6 +289,14 @@ async def upload_invoice(
     async_process: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
 ):
+    # 0. Reject asynchronous requests explicitly in Portfolio Edition (synchronous only)
+    if async_process or settings.ASYNC_PROCESSING_ENABLED:
+        if async_process:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Asynchronous background processing is disabled in Portfolio Edition. Upload invoices synchronously (async_process=false).",
+            )
+
     # 1. Sanitize original filename for logging and validation
     original_filename = sanitize_filename(file.filename)
     
@@ -422,68 +429,7 @@ async def upload_invoice(
             except OSError:
                 pass
 
-    # 9. Branch: Asynchronous processing vs Synchronous processing
-    if async_process:
-        # Asynchronous processing path:
-        # 1. Create Invoice with initial metadata
-        try:
-            db_invoice = Invoice(
-                original_filename=original_filename,
-                stored_filename=unique_filename,
-                file_hash=file_hash,
-            )
-            db.add(db_invoice)
-            await db.flush()
-
-            db_job = Job(
-                status=JobStatus.PENDING,
-                retry_count=0,
-                invoice_id=db_invoice.id,
-            )
-            db.add(db_job)
-            await db.commit()
-            await db.refresh(db_job)
-            await db.refresh(db_invoice)
-        except Exception as db_err:
-            await db.rollback()
-            await _cleanup_stored_file()
-            logger.error(f"Database error while saving async invoice/job: {str(db_err)}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to persist initial invoice record in database."
-            )
-
-        # 2. Enqueue background task to Celery
-        try:
-            process_invoice_task.delay(str(db_job.id))
-        except Exception as celery_err:
-            logger.error(f"Failed to enqueue Celery task for job {db_job.id}: {str(celery_err)}")
-            await db.execute(
-                update(Job)
-                .where(Job.id == db_job.id, Job.status == JobStatus.PENDING)
-                .values(
-                    status=JobStatus.FAILED,
-                    error_message="Failed to enqueue task: message broker temporarily unavailable.",
-                    updated_at=datetime.utcnow(),
-                )
-            )
-            await db.commit()
-            # NEVER delete the original PDF on Celery dispatch failure!
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Message broker temporarily unavailable. Job marked as FAILED."
-            )
-
-        response.status_code = status.HTTP_202_ACCEPTED
-        logger.info(f"Asynchronously enqueued invoice {db_invoice.id} with Job {db_job.id} for '{unique_filename}'.")
-        return UploadInvoiceResponse(
-            filename=unique_filename,
-            message="Invoice uploaded and enqueued for background processing.",
-            invoice=db_invoice,
-            job_id=db_job.id,
-        )
-
-    # 10. Perform text extraction and OCR parsing (Synchronous path)
+    # 9. Perform text extraction and OCR parsing (Synchronous path)
     try:
         text, ocr_used, parsed_dict = await OCRService.extract_invoice_text(unique_filename)
     except FileNotFoundError as fnf:
@@ -1298,150 +1244,16 @@ async def verify_admin_api_key(
 @router.post(
     "/jobs/{job_id}/retry",
     response_model=JobDetailResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Retry Failed Job",
-    description="Manually trigger a retry for a FAILED job. Uses atomic conditional update to eliminate race conditions.",
+    status_code=status.HTTP_501_NOT_IMPLEMENTED,
+    summary="Retry Failed Job (Disabled in Portfolio Edition)",
+    description="Background job retry is disabled in Portfolio Edition because invoice processing runs synchronously without Redis or Celery.",
 )
 async def retry_job(
     job_id: uuid.UUID,
-    db: AsyncSession = Depends(get_db),
 ):
-    query = (
-        select(Job)
-        .options(selectinload(Job.invoice))
-        .where(Job.id == job_id)
-    )
-    result = await db.execute(query)
-    job = result.scalar_one_or_none()
-
-    if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job with ID '{job_id}' not found.",
-        )
-
-    # 1. Permite exclusivamente Jobs com estado FAILED (rejeita COMPLETED ou PROCESSING)
-    if job.status == JobStatus.COMPLETED:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot retry a job that has already completed successfully.",
-        )
-    if job.status != JobStatus.FAILED:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot retry a job in status '{job.status.value if hasattr(job.status, 'value') else job.status}'. Only FAILED jobs can be retried.",
-        )
-
-    # 2. Verificar se a Invoice associada existe
-    if not job.invoice or not job.invoice.stored_filename:
-        raise HTTPException(
-            status_code=status.HTTP_410_GONE,
-            detail="Associated invoice record or filename is missing.",
-        )
-
-    stored_filename = job.invoice.stored_filename
-
-    # 3. Validações Anti-path traversal
-    try:
-        safe_stored_name = validate_storage_filename(stored_filename)
-    except InvalidStorageFilenameError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid stored filename format.",
-        )
-
-    try:
-        storage = get_storage_service()
-        file_exists = await anyio.to_thread.run_sync(storage.exists, safe_stored_name)
-    except InvalidStorageFilenameError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Path traversal attempt detected.",
-        )
-    except StorageError as st_err:
-        logger.error(f"Storage backend error checking file for retry_job {job_id}: {st_err}")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Storage service temporarily unavailable.",
-        )
-
-    # 4. Validar se o ficheiro existe no storage. Se não existir, falhar Job e devolver 410 Gone.
-    if not file_exists:
-        job.status = JobStatus.FAILED
-        job.error_message = "Invoice PDF file not found on disk."
-        job.lease_expires_at = None
-        job.updated_at = datetime.utcnow()
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_410_GONE,
-            detail=f"Original PDF file '{stored_filename}' not found on server disk.",
-        )
-
-    # 5. Transição Atómica FAILED -> PENDING via UPDATE condicional (elimina race conditions)
-    now = datetime.utcnow()
-    atomic_update_stmt = (
-        update(Job)
-        .where(
-            Job.id == job_id,
-            Job.status == JobStatus.FAILED,  # Garantia atómica: exclusivamente FAILED
-        )
-        .values(
-            status=JobStatus.PENDING,
-            error_message=None,
-            lease_expires_at=None,
-            updated_at=now,
-        )
-    )
-    update_res = await db.execute(atomic_update_stmt)
-    await db.commit()
-
-    # 6. Se rowcount != 1, outra chamada concorrente já alterou o estado ou o Job já não está FAILED
-    if update_res.rowcount != 1:
-        logger.warning(
-            f"Atomic retry update rejected for Job {job_id}: rowcount was {update_res.rowcount}."
-        )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Conflict: Job retry already initiated or job is no longer in FAILED state.",
-        )
-
-    # 7. Apenas a chamada que obteve rowcount == 1 publica a tarefa no Celery
-    try:
-        process_invoice_task.delay(str(job.id))
-    except Exception as celery_err:
-        logger.error(f"Failed to enqueue task for retried job {job.id}: {str(celery_err)}")
-        # UPDATE condicional compensatório: apenas se o Job continuar em PENDING
-        # (se um worker entretanto já tiver reclamado o Job, o status é PROCESSING e não é alterado)
-        await db.execute(
-            update(Job)
-            .where(
-                Job.id == job.id,
-                Job.status == JobStatus.PENDING,
-            )
-            .values(
-                status=JobStatus.FAILED,
-                error_message="Failed to enqueue task: message broker temporarily unavailable.",
-                updated_at=datetime.utcnow(),
-            )
-        )
-        await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Message broker temporarily unavailable. Retry failed.",
-        )
-
-    await db.refresh(job)
-    return JobDetailResponse(
-        job_id=job.id,
-        id=job.id,
-        status=job.status.value if hasattr(job.status, "value") else str(job.status),
-        retry_count=job.retry_count,
-        error_message=sanitize_error_message(job.error_message),
-        created_at=job.created_at,
-        updated_at=job.updated_at,
-        lease_expires_at=job.lease_expires_at,
-        invoice_id=job.invoice_id,
-        invoice=InvoiceResponse.model_validate(job.invoice) if job.invoice else None,
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="Background job retry is not available in Portfolio Edition (synchronous processing only).",
     )
 
 
@@ -1450,7 +1262,7 @@ async def verify_admin_or_session(
     session_cookie: Optional[str] = Cookie(default=None, alias=SESSION_COOKIE_NAME),
 ) -> str:
     """
-    Allows operational recovery via X-Admin-Key (preserving fail-closed 403 semantics)
+    Allows operational access via X-Admin-Key (preserving fail-closed 403 semantics)
     or via a valid authenticated administrator session cookie.
     """
     if session_cookie:
@@ -1463,32 +1275,26 @@ async def verify_admin_or_session(
 @admin_router.post(
     "/jobs/recover-stale",
     response_model=RecoverStaleJobsResponse,
-    status_code=status.HTTP_200_OK,
-    summary="Recover Stale and Orphaned Jobs",
-    description="Admin endpoint to recover PROCESSING jobs with expired leases and PENDING jobs older than timeout. Protected by X-Admin-Key or authenticated admin session.",
+    status_code=status.HTTP_501_NOT_IMPLEMENTED,
+    summary="Recover Stale Jobs (Disabled in Portfolio Edition)",
+    description="Stale background job recovery is disabled in Portfolio Edition (synchronous processing only). Protected by X-Admin-Key or authenticated admin session.",
 )
 async def recover_stale_jobs_endpoint(
     max_retries: int = Query(default=3, ge=1, le=10),
     pending_timeout_minutes: int = Query(default=10, ge=1, le=1440),
     _admin: str = Depends(verify_admin_or_session),
 ):
-    def _run_recover():
-        with get_sync_db() as sync_db:
-            return recover_stale_jobs(
-                sync_db,
-                max_retries=max_retries,
-                pending_timeout_minutes=pending_timeout_minutes,
-            )
-
-    result_dict = await anyio.to_thread.run_sync(_run_recover)
-    return RecoverStaleJobsResponse(**result_dict)
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="Stale job recovery is not available in Portfolio Edition (synchronous processing only).",
+    )
 
 
 @admin_router.get(
     "/ops/status",
     status_code=status.HTTP_200_OK,
     summary="Operational Health & Monitoring Status",
-    description="Returns sanitized DB, Redis, Celery worker, queue, job, disk, and backup telemetry. Protected by X-Admin-Key or admin session.",
+    description="Returns sanitized PostgreSQL database and storage health telemetry without Redis or Celery. Protected by X-Admin-Key or admin session.",
 )
 async def get_ops_status(
     _admin: str = Depends(verify_admin_or_session),

@@ -398,15 +398,6 @@
                   <button type="button" class="btn btn-outline btn-sm" id="btn-remove-file" title="Remove selected file">&times; Remove</button>
                 </div>
 
-                <!-- Async Option Toggle -->
-                <div class="upload-options">
-                  <input type="checkbox" id="chk-async-process" checked>
-                  <div class="option-text">
-                    <h4>Asynchronous Processing (Recommended)</h4>
-                    <p>Enqueues processing into the Celery & Redis pipeline in the background with secure lease fencing and real-time tracking.</p>
-                  </div>
-                </div>
-
                 <!-- Submit Button -->
                 <div>
                   <button type="button" class="btn btn-primary btn-lg" id="btn-submit-upload" disabled>
@@ -423,9 +414,9 @@
                 <div class="tracking-header">
                   <div>
                     <h3 style="font-size: 1rem; font-weight: 600;">Processing Status</h3>
-                    <p style="font-size: 0.8rem; color: var(--color-text-muted);" id="tracking-job-id">Job ID: --</p>
+                    <p style="font-size: 0.8rem; color: var(--color-text-muted);" id="tracking-job-id">Synchronous OCR &amp; Extraction Pipeline</p>
                   </div>
-                  <span class="badge badge-info" id="tracking-status-badge">PENDING</span>
+                  <span class="badge badge-info" id="tracking-status-badge">PROCESSING</span>
                 </div>
 
                 <div class="progress-container">
@@ -435,15 +426,15 @@
                 <ul class="tracking-steps" id="tracking-steps-list">
                   <li class="tracking-step completed" id="step-upload">
                     <span class="step-icon">&check;</span>
-                    <span>1. PDF upload completed and validated on disk</span>
+                    <span>1. PDF upload and security validation</span>
                   </li>
                   <li class="tracking-step current" id="step-enqueue">
                     <span class="step-icon">&bull;</span>
-                    <span>2. Task queued and published to Redis</span>
+                    <span>2. Private storage and duplicate check</span>
                   </li>
                   <li class="tracking-step" id="step-process">
                     <span class="step-icon">&bull;</span>
-                    <span>3. Celery worker processing OCR and data extraction</span>
+                    <span>3. Running OCR and structured invoice extraction</span>
                   </li>
                   <li class="tracking-step" id="step-persist">
                     <span class="step-icon">&bull;</span>
