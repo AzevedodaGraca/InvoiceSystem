@@ -10,6 +10,10 @@ class Settings(BaseSettings):
     # Database Settings
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5433/invoice_db"
     SYNC_DATABASE_URL: str = "postgresql+psycopg://postgres:postgres@localhost:5433/invoice_db"
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 20
+    DB_SSL_MODE: Optional[str] = None
+    DB_STATEMENT_CACHE_SIZE: Optional[int] = None
 
     # Celery & Redis Settings
     CELERY_BROKER_URL: str = "redis://localhost:6380/0"
@@ -46,6 +50,14 @@ class Settings(BaseSettings):
     OPS_STALE_PENDING_MINUTES: int = 10
     ALERT_WEBHOOK_URL: Optional[str] = None
 
+    # Storage Backend Settings (Portfolio Edition — Phase 2)
+    # Supported values: "local" (default) or "supabase"
+    STORAGE_BACKEND: str = "local"
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
+    SUPABASE_STORAGE_BUCKET: str = "invoices"
+    SUPABASE_STORAGE_TIMEOUT_SECONDS: float = 15.0
+
     # General Settings
     UPLOAD_DIR: str = "./uploads"
     QUARANTINE_DIR: str = "./quarantine"
@@ -76,6 +88,68 @@ class Settings(BaseSettings):
                 origins.append(origin)
         return origins
 
+    @property
+    def storage_backend_normalized(self) -> str:
+        return (self.STORAGE_BACKEND or "local").strip().lower()
+
+    @staticmethod
+    def _is_placeholder(value: str) -> bool:
+        lower = value.strip().lower()
+        return any(
+            marker in lower
+            for marker in (
+                "replace_with_",
+                "your_",
+                "placeholder",
+                "changeme",
+                "change_me",
+            )
+        )
+
+    def validate_storage_config(self) -> None:
+        """
+        Validate storage backend configuration.
+        Local storage never requires Supabase credentials.
+        Supabase storage fails closed if URL, service role key, or bucket are missing/invalid.
+        Never includes secret values in error messages.
+        """
+        backend = self.storage_backend_normalized
+        if backend not in ("local", "supabase"):
+            raise RuntimeError(
+                "Invalid STORAGE_BACKEND configuration. Expected 'local' or 'supabase'."
+            )
+
+        if backend != "supabase":
+            return
+
+        issues = []
+
+        url = (self.SUPABASE_URL or "").strip()
+        if not url or self._is_placeholder(url) or not url.startswith("https://"):
+            issues.append("SUPABASE_URL (must be a valid https:// project URL)")
+
+        service_key = (self.SUPABASE_SERVICE_ROLE_KEY or "").strip()
+        if not service_key or self._is_placeholder(service_key) or len(service_key) < 20:
+            issues.append("SUPABASE_SERVICE_ROLE_KEY (missing or placeholder)")
+
+        bucket = (self.SUPABASE_STORAGE_BUCKET or "").strip()
+        if (
+            not bucket
+            or self._is_placeholder(bucket)
+            or "/" in bucket
+            or "\\" in bucket
+            or ".." in bucket
+        ):
+            issues.append("SUPABASE_STORAGE_BUCKET (missing or invalid bucket name)")
+
+        if float(self.SUPABASE_STORAGE_TIMEOUT_SECONDS) <= 0:
+            issues.append("SUPABASE_STORAGE_TIMEOUT_SECONDS (must be > 0)")
+
+        if issues:
+            raise RuntimeError(
+                f"Supabase storage configuration invalid. Fix: {'; '.join(issues)}"
+            )
+
     def validate_security_config(self) -> None:
         """
         Enforce fail-closed security requirements in production.
@@ -86,27 +160,14 @@ class Settings(BaseSettings):
         if not self.is_production:
             return
 
-        def _is_placeholder(value: str) -> bool:
-            lower = value.strip().lower()
-            return any(
-                marker in lower
-                for marker in (
-                    "replace_with_",
-                    "your_",
-                    "placeholder",
-                    "changeme",
-                    "change_me",
-                )
-            )
-
         issues = []
 
         username = (self.APP_ADMIN_USERNAME or "").strip()
-        if not username or _is_placeholder(username):
+        if not username or self._is_placeholder(username):
             issues.append("APP_ADMIN_USERNAME (missing or placeholder)")
 
         pw_hash = (self.APP_ADMIN_PASSWORD_HASH or "").strip()
-        if not pw_hash or _is_placeholder(pw_hash):
+        if not pw_hash or self._is_placeholder(pw_hash):
             issues.append("APP_ADMIN_PASSWORD_HASH (missing or placeholder)")
         elif not pw_hash.startswith("$argon2id$") or pw_hash.count("$") < 5:
             issues.append(
@@ -115,11 +176,11 @@ class Settings(BaseSettings):
             )
 
         session_secret = (self.SESSION_SECRET_KEY or "").strip()
-        if len(session_secret) < 32 or _is_placeholder(session_secret):
+        if len(session_secret) < 32 or self._is_placeholder(session_secret):
             issues.append("SESSION_SECRET_KEY (must be at least 32 non-placeholder characters)")
 
         admin_key = (self.ADMIN_API_KEY or "").strip()
-        if len(admin_key) < 16 or _is_placeholder(admin_key):
+        if len(admin_key) < 16 or self._is_placeholder(admin_key):
             issues.append("ADMIN_API_KEY (must be at least 16 non-placeholder characters)")
 
         if int(self.SESSION_TTL_HOURS) < 1:
@@ -129,6 +190,8 @@ class Settings(BaseSettings):
             raise RuntimeError(
                 f"Production security configuration invalid. Fix: {'; '.join(issues)}"
             )
+
+        self.validate_storage_config()
 
 
 settings = Settings()

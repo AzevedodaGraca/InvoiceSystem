@@ -16,6 +16,7 @@ alembic==1.13.1
 python-dotenv==1.0.1
 reportlab==4.1.0
 requests==2.32.3
+httpx==0.28.1
 greenlet>=3.0.0
 argon2-cffi==25.1.0
 

@@ -226,10 +226,13 @@ def create_app(app_settings: Optional[Settings] = None) -> FastAPI:
         except Exception as exc:
             logger.error(f"Readiness check failed (redis): {type(exc).__name__}")
 
-        # 3. Upload storage check
+        # 3. Upload storage check (supports both local and Supabase Storage backends)
         try:
-            upload_dir = os.path.abspath(cfg.UPLOAD_DIR)
-            if os.path.isdir(upload_dir) and os.access(upload_dir, os.W_OK):
+            from src.services.storage_service import get_storage_service
+
+            storage = get_storage_service(cfg)
+            storage_ok, _ = await anyio.to_thread.run_sync(storage.health_check)
+            if storage_ok:
                 checks["storage"] = "ok"
         except Exception as exc:
             logger.error(f"Readiness check failed (storage): {type(exc).__name__}")

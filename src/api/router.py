@@ -2,6 +2,7 @@ import hashlib
 import logging
 import os
 import secrets
+import tempfile
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
@@ -52,6 +53,13 @@ from src.services.auth_service import (
 from src.services.ocr_service import OCRService
 from src.services.ops_service import collect_operational_status
 from src.services.pdf_service import PDFServiceError, OCRError
+from src.services.storage_service import (
+    InvalidStorageFilenameError,
+    StorageError,
+    StorageNotFoundError,
+    get_storage_service,
+    validate_storage_filename,
+)
 from src.services.deduplication_service import (
     compute_normalized_identity,
     compute_invoice_lock_key,
@@ -315,80 +323,104 @@ async def upload_invoice(
             detail="File size exceeds the 10 MB limit."
         )
 
-    # 5. Ensure upload directory exists
+    # 5. Resolve configured StorageService (local filesystem or private Supabase Storage)
     try:
-        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-    except Exception as e:
-        logger.error(f"Failed to create upload directory '{settings.UPLOAD_DIR}': {str(e)}")
+        storage = get_storage_service()
+    except StorageError as storage_cfg_err:
+        logger.error(f"Storage backend configuration error: {storage_cfg_err}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error configuring upload directory."
+            detail="Internal server error configuring upload storage.",
         )
 
     # 6. Generate unique filename
     unique_filename = f"{uuid.uuid4()}.pdf"
-    file_path = os.path.join(settings.UPLOAD_DIR, unique_filename)
+    saved_to_storage = False
+
+    async def _cleanup_stored_file() -> None:
+        if not saved_to_storage:
+            return
+        try:
+            await anyio.to_thread.run_sync(storage.delete, unique_filename)
+        except Exception as rm_err:
+            logger.error(
+                f"Failed to remove stored file '{unique_filename}' during cleanup: {type(rm_err).__name__}"
+            )
 
     logger.info(
         f"Validation passed for '{original_filename}' ({file.size or 'unknown'} bytes). "
-        f"Saving asynchronously to '{file_path}'."
+        f"Persisting via '{storage.backend_name}' storage as '{unique_filename}'."
     )
 
-    # 7. Write file asynchronously in streaming chunks, validating signature and size limit
+    # 7. Stream upload into a temporary file, validating PDF signature, size limit, and SHA-256
+    fd, temp_upload_path = tempfile.mkstemp(prefix="upload_", suffix=".pdf")
+    os.close(fd)
     try:
-        file_hash = await anyio.to_thread.run_sync(write_file_and_hash, file_path, file)
-    except InvalidPDFSignatureError as pe:
-        logger.warning(f"Validation failed for '{original_filename}': {str(pe)}")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid PDF file. The file content does not match a valid PDF signature.",
-        )
-    except FileSizeExceededError as fe:
-        logger.warning(f"Validation failed for '{original_filename}': {str(fe)}")
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="File size exceeds the 10 MB limit.",
-        )
-    except Exception as e:
-        logger.error(f"Failed to write file to disk: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to save uploaded file."
-        )
-
-    # 8. Check for duplicate invoice using computed SHA-256
-    try:
-        dup_query = select(Invoice).filter(Invoice.file_hash == file_hash)
-        dup_result = await db.execute(dup_query)
-        existing_invoice = dup_result.scalar_one_or_none()
-        if existing_invoice:
-            logger.warning(
-                f"Duplicate invoice detected for '{original_filename}' with hash '{file_hash}' "
-                f"matching invoice {existing_invoice.id}. Rejecting upload."
+        try:
+            file_hash = await anyio.to_thread.run_sync(write_file_and_hash, temp_upload_path, file)
+        except InvalidPDFSignatureError as pe:
+            logger.warning(f"Validation failed for '{original_filename}': {str(pe)}")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid PDF file. The file content does not match a valid PDF signature.",
             )
-            if os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except Exception as rm_err:
-                    logger.error(f"Failed to remove duplicate file '{file_path}': {str(rm_err)}")
-
-            return make_duplicate_response(
-                existing_invoice,
-                detail=f"An invoice with identical content has already been uploaded (Invoice ID: {existing_invoice.id}).",
+        except FileSizeExceededError as fe:
+            logger.warning(f"Validation failed for '{original_filename}': {str(fe)}")
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="File size exceeds the 10 MB limit.",
             )
-    except HTTPException:
-        raise
-    except Exception as db_check_err:
-        if os.path.exists(file_path):
+        except Exception as e:
+            logger.error(f"Failed to buffer uploaded file: {type(e).__name__}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to save uploaded file.",
+            )
+
+        # 8. Check for duplicate invoice using computed SHA-256 before persisting to storage
+        try:
+            dup_query = select(Invoice).filter(Invoice.file_hash == file_hash)
+            dup_result = await db.execute(dup_query)
+            existing_invoice = dup_result.scalar_one_or_none()
+            if existing_invoice:
+                logger.warning(
+                    f"Duplicate invoice detected for '{original_filename}' with hash '{file_hash}' "
+                    f"matching invoice {existing_invoice.id}. Rejecting upload."
+                )
+                return make_duplicate_response(
+                    existing_invoice,
+                    detail=f"An invoice with identical content has already been uploaded (Invoice ID: {existing_invoice.id}).",
+                )
+        except HTTPException:
+            raise
+        except Exception as db_check_err:
+            logger.error(f"Database error during duplicate check: {str(db_check_err)}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database error validating invoice uniqueness.",
+            )
+
+        # 8b. Persist validated PDF to configured storage backend
+        try:
+            await anyio.to_thread.run_sync(
+                storage.save_from_path,
+                unique_filename,
+                temp_upload_path,
+                "application/pdf",
+            )
+            saved_to_storage = True
+        except StorageError as st_err:
+            logger.error(f"Storage backend error saving '{unique_filename}': {st_err}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to save uploaded file.",
+            )
+    finally:
+        if os.path.exists(temp_upload_path):
             try:
-                os.remove(file_path)
-            except Exception:
+                os.remove(temp_upload_path)
+            except OSError:
                 pass
-        logger.error(f"Database error during duplicate check: {str(db_check_err)}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Database error validating invoice uniqueness.",
-        )
 
     # 9. Branch: Asynchronous processing vs Synchronous processing
     if async_process:
@@ -414,11 +446,7 @@ async def upload_invoice(
             await db.refresh(db_invoice)
         except Exception as db_err:
             await db.rollback()
-            if os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except Exception as rm_err:
-                    logger.error(f"Failed to remove file '{file_path}' after DB error: {str(rm_err)}")
+            await _cleanup_stored_file()
             logger.error(f"Database error while saving async invoice/job: {str(db_err)}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -460,44 +488,28 @@ async def upload_invoice(
         text, ocr_used, parsed_dict = await OCRService.extract_invoice_text(unique_filename)
     except FileNotFoundError as fnf:
         logger.error(f"Uploaded file missing during extraction for '{original_filename}': {str(fnf)}")
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
+        await _cleanup_stored_file()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Uploaded file could not be found for processing.",
         )
     except OCRError as oe:
         logger.error(f"OCR engine error during sync upload for '{original_filename}': {str(oe)}")
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
+        await _cleanup_stored_file()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to extract text from PDF document using OCR.",
         )
     except PDFServiceError as pe:
         logger.error(f"PDFService error during sync upload for '{original_filename}': {str(pe)}")
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
+        await _cleanup_stored_file()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to process and extract text from PDF document.",
         )
     except Exception as e:
         logger.exception(f"Unexpected error during sync extraction for '{original_filename}': {str(e)}")
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
+        await _cleanup_stored_file()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="An unexpected error occurred during invoice extraction.",
@@ -521,11 +533,7 @@ async def upload_invoice(
                     await db.execute(sa_text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": k})
         except Exception as lock_err:
             await db.rollback()
-            if os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except Exception as rm_err:
-                    logger.error(f"Failed to remove file '{file_path}' after lock error: {rm_err}")
+            await _cleanup_stored_file()
             logger.error(f"Failed to acquire advisory lock for invoice concurrency protection: {lock_err}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -545,11 +553,7 @@ async def upload_invoice(
             f"(company='{c_name}', vat='{v_num}', inv='{i_num}') "
             f"matching existing invoice {duplicate_inv.id}."
         )
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception as rm_err:
-                logger.error(f"Failed to remove duplicate file '{file_path}': {str(rm_err)}")
+        await _cleanup_stored_file()
         return make_duplicate_response(
             duplicate_inv,
             detail=f"An invoice with identical number and supplier has already been registered (Invoice ID: {duplicate_inv.id}).",
@@ -590,11 +594,7 @@ async def upload_invoice(
         await db.refresh(db_invoice)
     except IntegrityError as ie:
         await db.rollback()
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
+        await _cleanup_stored_file()
         err_msg = str(ie.orig) if hasattr(ie, "orig") else str(ie)
         is_dup_constraint = any(idx in err_msg for idx in [
             "uq_invoices_vat_invoice",
@@ -632,11 +632,7 @@ async def upload_invoice(
             )
     except Exception as db_err:
         await db.rollback()
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception as rm_err:
-                logger.error(f"Failed to remove file '{file_path}' after DB error: {str(rm_err)}")
+        await _cleanup_stored_file()
         logger.error(f"Database error while saving invoice: {str(db_err)}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -735,16 +731,16 @@ async def download_invoice_pdf(
             detail=f"No invoice found matching ID '{invoice_id}'.",
         )
 
-    # 3. Validate stored_filename
+    # 3. Validate stored_filename against path traversal
     if not invoice.stored_filename:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No stored PDF file associated with this invoice.",
         )
 
-    raw_stored_name = invoice.stored_filename.strip()
-    # Check for path traversal characters
-    if not raw_stored_name or "/" in raw_stored_name or "\\" in raw_stored_name or ".." in raw_stored_name:
+    try:
+        safe_stored_name = validate_storage_filename(invoice.stored_filename)
+    except InvalidStorageFilenameError:
         logger.warning(
             f"Security alert: Malicious or invalid stored_filename '{invoice.stored_filename}' for invoice {invoice.id}."
         )
@@ -753,30 +749,16 @@ async def download_invoice_pdf(
             detail="Invalid stored filename.",
         )
 
-    base_dir = os.path.abspath(settings.UPLOAD_DIR)
-    target_path = os.path.abspath(os.path.join(base_dir, raw_stored_name))
-
-    # Strict containment check: target_path must be directly within base_dir
-    if os.path.dirname(target_path) != base_dir or os.path.commonpath([base_dir, target_path]) != base_dir:
-        logger.warning(
-            f"Security alert: Path traversal resolution failure for invoice {invoice.id}."
-        )
+    try:
+        storage = get_storage_service()
+    except StorageError as storage_cfg_err:
+        logger.error(f"Storage backend configuration error: {storage_cfg_err}")
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid file path.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error configuring upload storage.",
         )
 
-    # 4. Check if file actually exists on disk
-    if not os.path.isfile(target_path):
-        logger.warning(
-            f"File not found on disk for invoice {invoice.id} (stored filename: {raw_stored_name})."
-        )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="The requested invoice PDF file was not found on the server.",
-        )
-
-    # 5. Determine safe download filename for Content-Disposition
+    # 4. Determine safe download filename for Content-Disposition
     download_filename = None
     if invoice.original_filename:
         cleaned_orig = sanitize_filename(invoice.original_filename)
@@ -788,10 +770,56 @@ async def download_invoice_pdf(
     if not download_filename:
         download_filename = f"invoice_{invoice.id}.pdf"
 
-    return FileResponse(
-        path=target_path,
+    # 5. Serve from local filesystem or private remote storage (always via authenticated API)
+    try:
+        local_path = storage.get_local_path(safe_stored_name)
+    except InvalidStorageFilenameError:
+        logger.warning(
+            f"Security alert: Path traversal resolution failure for invoice {invoice.id}."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid file path.",
+        )
+
+    if local_path is not None:
+        if not os.path.isfile(local_path):
+            logger.warning(
+                f"File not found on disk for invoice {invoice.id} (stored filename: {safe_stored_name})."
+            )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="The requested invoice PDF file was not found on the server.",
+            )
+        return FileResponse(
+            path=local_path,
+            media_type="application/pdf",
+            filename=download_filename,
+        )
+
+    try:
+        pdf_bytes = await anyio.to_thread.run_sync(storage.read, safe_stored_name)
+    except StorageNotFoundError:
+        logger.warning(
+            f"File not found in remote storage for invoice {invoice.id} (stored filename: {safe_stored_name})."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="The requested invoice PDF file was not found on the server.",
+        )
+    except StorageError as st_err:
+        logger.error(
+            f"Remote storage error downloading invoice {invoice.id}: {st_err}"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Storage service temporarily unavailable.",
+        )
+
+    return Response(
+        content=pdf_bytes,
         media_type="application/pdf",
-        filename=download_filename,
+        headers={"Content-Disposition": f'attachment; filename="{download_filename}"'},
     )
 
 
@@ -1314,27 +1342,31 @@ async def retry_job(
     stored_filename = job.invoice.stored_filename
 
     # 3. Validações Anti-path traversal
-    if "/" in stored_filename or "\\" in stored_filename or ".." in stored_filename:
+    try:
+        safe_stored_name = validate_storage_filename(stored_filename)
+    except InvalidStorageFilenameError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid stored filename format.",
         )
 
-    base_dir = os.path.abspath(settings.UPLOAD_DIR)
-    target_path = os.path.abspath(os.path.join(base_dir, stored_filename))
     try:
-        common = os.path.commonpath([base_dir, target_path])
-    except ValueError:
-        common = ""
-
-    if common != base_dir or os.path.dirname(target_path) != base_dir:
+        storage = get_storage_service()
+        file_exists = await anyio.to_thread.run_sync(storage.exists, safe_stored_name)
+    except InvalidStorageFilenameError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Path traversal attempt detected.",
         )
+    except StorageError as st_err:
+        logger.error(f"Storage backend error checking file for retry_job {job_id}: {st_err}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Storage service temporarily unavailable.",
+        )
 
-    # 4. Validar se o ficheiro físico existe no disco. Se não existir, falhar Job e devolver 410 Gone.
-    if not os.path.isfile(target_path):
+    # 4. Validar se o ficheiro existe no storage. Se não existir, falhar Job e devolver 410 Gone.
+    if not file_exists:
         job.status = JobStatus.FAILED
         job.error_message = "Invoice PDF file not found on disk."
         job.lease_expires_at = None
