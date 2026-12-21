@@ -1,249 +1,300 @@
-# InvoiceSystem v1.0 — Backend de Processamento e Gestão de Facturas
+# InvoiceSystem
 
-Sistema backend robusto, modular e seguro para ingestão, extracção de dados (OCR/digital), parsing de campos contabilísticos e gestão completa do ciclo de vida de facturas em formato PDF.
+A full-stack, security-focused web application for ingesting PDF invoices, extracting structured accounting fields via digital text extraction and OCR, preventing duplicate records, and managing invoices through an authenticated web dashboard.
+
+**Live Application (Portfolio Edition):** https://app.invoicesystem26.nl
 
 ---
 
-## 1. Arquitectura e Tecnologias
+## Overview
 
-O sistema combina uma API assíncrona em **FastAPI**, persistência relacional com **SQLAlchemy 2.0 (asyncpg / psycopg3)** e **PostgreSQL 15**, migrações de esquema com **Alembic**, fila de tarefas em segundo plano com **Celery + Redis** e uma camada de processamento de documentos com `pdfplumber` e `pytesseract`.
+InvoiceSystem automates the end-to-end lifecycle of PDF invoices: upload validation, cryptographic and semantic deduplication, optical character recognition (OCR) with Dutch and English support, structured metadata parsing, relational persistence in PostgreSQL, private object storage, and authenticated PDF downloads.
 
+This repository maintains two distinct deployment architectures on separate branches:
+
+| Edition | Branch | Target Infrastructure | Processing & Session Architecture |
+| :--- | :--- | :--- | :--- |
+| **Portfolio Edition** *(this branch)* | `portfolio-edition` | Render Free (Docker) + Supabase Free (PostgreSQL & Private Storage) | **Zero Redis / Zero Celery** — synchronous OCR pipeline, stateless HMAC-SHA256 signed cookies with bounded in-memory revocation and rate limiting, private Supabase Storage bucket |
+| **Production VPS Edition** | `github-clean` | Single Linux VPS (Docker Compose + Caddy auto-HTTPS) | Asynchronous Celery worker + Redis broker/sessions, local persistent filesystem storage, automated Stage 6.2 backups with `age` encryption |
+
+---
+
+## Key Features
+
+- **Hardened PDF Upload Pipeline:** Enforces `.pdf` extension, `application/pdf` MIME type, `%PDF-` magic header signature, and a strict 10 MB streaming size limit with automatic cleanup of rejected or failed uploads.
+- **Digital Text Extraction + OCR Fallback:** Uses `pdfplumber` for text-native PDFs and falls back to `pdf2image` (Poppler) + `pytesseract` (Tesseract OCR with Dutch `nld` language pack) with configurable page (`OCR_MAX_PAGES`) and resolution (`OCR_DPI`) limits.
+- **Structured Invoice Parsing:** Extracts supplier name, invoice number, VAT/BTW number, invoice date, due date, purchase order, billing/delivery addresses, subtotal, VAT amount, total amount, and currency.
+- **Multi-Layer Duplicate Prevention:**
+  - Cryptographic SHA-256 content hash check before remote storage upload (`HTTP 409 Conflict`).
+  - Normalized semantic identity matching (VAT + invoice number, or supplier + invoice number fallback).
+  - PostgreSQL transaction-scoped advisory locks (`pg_advisory_xact_lock`) and database-level partial unique indexes (`uq_invoices_vat_invoice`, `uq_invoices_company_invoice`) to eliminate race conditions.
+- **Pluggable Private Storage (`StorageService`):** Clean abstraction supporting `LocalStorageBackend` for local development and `SupabaseStorageBackend` (private bucket via server-side REST API, never exposing public URLs or `service_role` keys).
+- **Single-Administrator Authentication:** Argon2id password verification with timing equalization, HMAC-SHA256 signed `HttpOnly` session cookies (12-hour TTL), immediate logout revocation, and bounded per-IP login rate limiting.
+- **Dashboard & Invoice Management UI:** Responsive Vanilla JavaScript SPA with KPI summary cards, searchable/filterable paginated invoice table, detail inspection modal, authenticated PDF download, and safe invoice deletion.
+
+---
+
+## Screenshots
+
+> *Screenshots using anonymized sample invoices will be added here after final UI capture.*
+
+| View | Preview |
+| :--- | :--- |
+| **Login Screen** | `<!-- Placeholder: docs/screenshots/login.png -->` |
+| **Dashboard Overview** | `<!-- Placeholder: docs/screenshots/dashboard.png -->` |
+| **Synchronous PDF Upload & OCR** | `<!-- Placeholder: docs/screenshots/upload.png -->` |
+| **Invoice List & Detail Modal** | `<!-- Placeholder: docs/screenshots/invoices.png -->` |
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart TD
+    Browser["Browser (Vanilla JS SPA)"]
+    Render["Render Free Web Service (FastAPI + Uvicorn --workers 1)"]
+    Auth["AuthService (Argon2id + HMAC-SHA256 Cookies + In-Memory Rate Limit)"]
+    Upload["Upload & Deduplication (10 MB Stream, %PDF-, SHA-256, Advisory Locks)"]
+    OCR["OCRService (pdfplumber + Poppler + Tesseract OCR)"]
+    Storage["StorageService (SupabaseStorageBackend / LocalStorageBackend)"]
+    SupaDB["Supabase PostgreSQL (Session Pooler, TLS require)"]
+    SupaBucket["Supabase Storage (Private Bucket: invoices)"]
+
+    Browser -->|"HTTPS (HttpOnly Signed Cookie)"| Render
+    Render --> Auth
+    Render --> Upload
+    Upload -->|"1. SHA-256 & Semantic Check"| SupaDB
+    Upload -->|"2. Store Validated PDF"| Storage
+    Upload -->|"3. Extract & Parse"| OCR
+    OCR -->|"Temp File (Cleaned in finally)"| Storage
+    Storage -->|"Server-Side REST API (Private)"| SupaBucket
+    Render -->|"Authenticated PDF Stream"| Browser
 ```
-                       +-------------------+
-                       |    Cliente / UI   |
-                       +---------+---------+
-                                 |
-     1. POST /upload-invoice     | 4. GET /invoice/{id}
-     2. GET /invoices (filtros)  | 5. GET /invoice/{id}/pdf
-                                 v
-                       +-------------------+
-                       |      FastAPI      |
-                       |    (API Layer)    |
-                       +----+---------+----+
-                            |         |
-      (Upload Seguro / Hash)|         | Persistência / Consultas
-      (10 MB / Magic Bytes) v         v
-                       +----+----+  +-------------+
-                       | Uploads |  | PostgreSQL  |
-                       | Storage |  |  (Invoices) |
-                       +----+----+  +-------------+
-                            |
-           +----------------+----------------+
-           |                                 |
-           v                                 v
-     +------------+                    +------------+
-     | pdfplumber |                    | pytesseract|
-     |  (Digital) |                    |    (OCR)   |
-     +-----+------+                    +-----+------+
-           |                                 |
-           +----------------+----------------+
-                            v
-               +--------------------------+
-               |   InvoiceParserService   |
-               | (RegEx / Heurísticas)    |
-               +--------------------------+
-```
 
-### Principais Capacidades
-- **Upload Seguro com Streaming**: Validação de assinatura mágica (`%PDF-`), imposição estrita de 10 MB em blocos (limpeza imediata de ficheiros parciais) e cálculo de hash criptográfico **SHA-256** sem sobrecarga de memória.
-- **Prevenção de Duplicados**: Verificação por SHA-256 contra a base de dados, rejeitando re-envios com **HTTP 409 Conflict**.
-- **Parsing Automático de Metadados**: Extracção de fornecedor/empresa, número de factura, NIF/VAT, datas de emissão e vencimento, valores financeiros (subtotal, IVA, total) e moeda.
-- **Listagem Paginada e Filtros Inteligentes**: Suporte a paginação com `limit` (máximo 100) e `offset`, filtros parciais case-insensitive para empresa, fornecedor e número de factura, filtros por data/intervalo e ordenação estável (`created_at DESC, id DESC`).
-- **Download Seguro**: Endpoint de download de PDFs protegendo contra vulnerabilidades de *Path Traversal*, resolução de directórios em `UPLOAD_DIR`, cabeçalho `Content-Disposition` seguro e tratamento de ficheiros em falta sem perda de dados.
-- **Compatibilidade Python 3.9 a 3.12**: Suporte a ambientes de desenvolvimento e produção modernos.
+### Request Flow (Synchronous Upload)
+1. Client submits a PDF to `POST /api/v1/upload-invoice?async_process=false` with a valid signed session cookie.
+2. FastAPI streams the file into a temporary file, validating extension, MIME type, `%PDF-` header, 10 MB limit, and computing SHA-256.
+3. Exact SHA-256 duplicate check executes against PostgreSQL **before** uploading to remote storage (`409 Conflict` if already present).
+4. Validated PDF is persisted via `StorageService` under a generated UUID filename (`<uuid>.pdf`), and the temporary upload file is removed in `finally`.
+5. `OCRService` retrieves the PDF (materializing a temporary file for remote storage and removing it unconditionally in `finally`), runs `pdfplumber` / Tesseract OCR, and parses invoice fields.
+6. FastAPI acquires deterministic PostgreSQL `pg_advisory_xact_lock` keys, checks semantic duplicates, and commits the `Invoice` row. Any failure or duplicate rolls back the transaction and deletes the newly uploaded object from storage without affecting canonical records.
 
 ---
 
-## 2. Pré-requisitos
+## Technology Stack
 
-### 2.1 Dependências de Sistema (OCR e PDF)
-Para suporte a facturas digitalizadas/scaneadas e conversão de páginas PDF:
-
-- **macOS (via Homebrew):**
-  ```bash
-  brew install tesseract poppler
-  ```
-- **Linux (Debian / Ubuntu):**
-  ```bash
-  sudo apt-get update && sudo apt-get install -y tesseract-ocr poppler-utils
-  ```
-
-### 2.2 Docker & Docker Compose
-Instale o Docker Engine ou Docker Desktop para executar os serviços de PostgreSQL e Redis.
-
-### 2.3 Python
-- Python 3.9+, Python 3.11 ou Python 3.12 (recomendado para novos ambientes de produção).
+- **Backend:** Python 3.12 (compatible with 3.9+), FastAPI `0.111.0`, Uvicorn `0.30.1`
+- **Database & ORM:** PostgreSQL 15–17, SQLAlchemy `2.0.31` (async `asyncpg` + sync `psycopg` v3), Alembic `1.13.1`
+- **Document & OCR Processing:** `pdfplumber`, `pdf2image`, `pytesseract`, Tesseract OCR (`tesseract-ocr`, `tesseract-ocr-nld`), Poppler (`poppler-utils`)
+- **Storage Integration:** `httpx` against Supabase Storage REST API (private bucket) / atomic local filesystem backend
+- **Security & Auth:** `argon2-cffi` (Argon2id), Python stdlib `hmac` / `hashlib` / `secrets` / `threading`
+- **Frontend:** Semantic HTML5, CSS3, Vanilla JavaScript (ES Modules, no frontend build step)
+- **Container & Hosting:** Multi-stage non-root Docker image, Render Free Web Service, Supabase Free, TransIP DNS
 
 ---
 
-## 3. Instalação e Configuração
+## Application Security
 
-### 3.1 Configuração do Ambiente Virtual
+- **Authentication & Sessions:**
+  - Passwords hashed with Argon2id (`argon2-cffi`); constant-time username verification (`secrets.compare_digest`) with dummy-hash timing equalization to prevent username enumeration.
+  - Stateless HMAC-SHA256 signed tokens (`<base64url(payload)>.<base64url(signature)>`) validated with `hmac.compare_digest`, strict claim/type checks (rejecting boolean and non-finite timestamps), and a 12-hour `exp` TTL.
+  - Session cookies set with `HttpOnly`, `Secure` (in production), `SameSite=Lax`, `Path=/`, and `max_age=43200`.
+  - Bounded, thread-safe in-memory logout revocation (`MAX_REVOKED_TOKENS = 10,000`) and per-IP login rate limiting (`MAX_RATE_LIMIT_IPS = 10,000`).
+- **Private Document Access:**
+  - Supabase Storage bucket is configured `public = false`, `file_size_limit = 10 MB`, `allowed_mime_types = ['application/pdf']`.
+  - PDFs are streamed exclusively through `GET /api/v1/invoice/{invoice_id}/pdf` after session authentication; `SUPABASE_SERVICE_ROLE_KEY` never leaves the server.
+  - Strict filename validation (`validate_storage_filename`) and `os.path.commonpath` checks prevent path traversal on all backends.
+- **HTTP & Proxy Hardening:**
+  - CSRF middleware validates `Origin`, `Referer`, and `Sec-Fetch-Site` on state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`).
+  - Explicit `CORS_ORIGINS` allowlist (wildcards rejected).
+  - Security headers on every response: `Content-Security-Policy` (`script-src 'self'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Request-ID`, and `Strict-Transport-Security` in production.
+  - Production startup (`APP_ENV=production`) disables `/docs`, `/redoc`, and `/openapi.json` and fails closed if any required secret is missing, malformed, or a placeholder.
+  - Uvicorn restricts `--forwarded-allow-ips` to private RFC1918/loopback proxy ranges (`127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`) to prevent `X-Forwarded-For` spoofing of login rate limits.
+
+---
+
+## Database and Storage Architecture
+
+### Database Schema & Migrations
+Managed via Alembic (`alembic/versions/`, 6 linear revisions up to `e502_unique_invoice_identity`):
+- **`invoices`:** Stores extracted metadata (`company_name`, `invoice_number`, `vat_number`, `invoice_date`, `due_date`, `subtotal`, `vat_amount`, `total_amount`, `currency`, addresses, `purchase_order`), file references (`original_filename`, `stored_filename`, `file_hash`), `raw_text`, and normalized identity columns (`normalized_company_name`, `normalized_vat_number`, `normalized_invoice_number`).
+- **`jobs`:** Retained for historical read-only job lookup (`GET /api/v1/jobs/{job_id}`) with foreign key to `invoices.id`.
+- **Uniqueness Indexes:**
+  - `uq_invoices_vat_invoice` — partial unique index on `(normalized_vat_number, normalized_invoice_number)` where both are non-null.
+  - `uq_invoices_company_invoice` — partial unique index on `(normalized_company_name, normalized_invoice_number)` where VAT is null and both are non-null.
+  - `ix_invoices_file_hash` — index on SHA-256 content hash.
+
+### Connection Pooling & TLS
+`src/database/session.py` builds both async (`asyncpg`) and sync (`psycopg`) engines from configurable settings (`DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_SSL_MODE`, optional `DB_STATEMENT_CACHE_SIZE`), supporting local non-SSL PostgreSQL by default and Supabase Session Pooler (IPv4, port `5432`, `DB_SSL_MODE=require`, small pool `3/5`) in production.
+
+### Storage Abstraction
+`src/services/storage_service.py` defines `StorageBackend` (`save`, `save_from_path`, `read`, `delete`, `exists`, `health_check`):
+- `STORAGE_BACKEND=local` (default): atomic writes into `UPLOAD_DIR`.
+- `STORAGE_BACKEND=supabase`: authenticated REST calls to a private Supabase Storage bucket with explicit timeouts and secret redaction.
+
+---
+
+## API Overview
+
+All `/api/v1/*` application routes (except `/api/v1/auth/login` and `/api/v1/auth/logout`) require a valid administrator session cookie.
+
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/health` | Public | Lightweight liveness probe (`{"status": "ok"}`) |
+| `GET` | `/ready` | Public | Readiness probe verifying PostgreSQL and configured Storage backend |
+| `POST` | `/api/v1/auth/login` | Public | Authenticates administrator and sets signed `HttpOnly` cookie |
+| `POST` | `/api/v1/auth/logout` | Cookie | Revokes session token (`jti`) and clears cookie |
+| `GET` | `/api/v1/auth/me` | Cookie | Returns current authentication status |
+| `POST` | `/api/v1/upload-invoice` | Cookie | Synchronous PDF upload, validation, OCR, deduplication, and persistence (`async_process=true` returns `400`) |
+| `GET` | `/api/v1/invoices` | Cookie | Paginated invoice list with company, supplier, invoice number, and date range filters |
+| `GET` | `/api/v1/invoice/{invoice_id}` | Cookie | Retrieve single invoice details |
+| `GET` | `/api/v1/invoice/{invoice_id}/pdf` | Cookie | Authenticated private PDF download (`application/pdf`) |
+| `DELETE` | `/api/v1/invoice/{invoice_id}` | Cookie | Delete invoice record (`204 No Content`) |
+| `GET` | `/api/v1/dashboard/summary` | Cookie | Aggregated invoice KPIs and currency totals |
+| `POST` | `/api/v1/extract-text` | Cookie | Extract raw text from a stored PDF via `OCRService` |
+| `POST` | `/api/v1/parse-invoice` | Cookie | Extract and parse structured fields from a stored PDF |
+| `GET` | `/api/v1/jobs/{job_id}` | Cookie | Read-only lookup of historical job records |
+| `POST` | `/api/v1/jobs/{job_id}/retry` | Cookie | Returns `501 Not Implemented` (synchronous-only edition) |
+| `POST` | `/api/v1/jobs/recover-stale` | `X-Admin-Key` or Cookie | Returns `501 Not Implemented` (synchronous-only edition) |
+| `GET` | `/api/v1/ops/status` | `X-Admin-Key` or Cookie | Sanitized PostgreSQL and Storage operational health telemetry |
+
+---
+
+## Local Development Setup
+
+### 1. System Prerequisites
+- Python 3.12 (or 3.9+)
+- Docker (for local PostgreSQL)
+- Tesseract OCR and Poppler:
+  ```bash
+  # macOS (Homebrew)
+  brew install tesseract tesseract-lang poppler
+
+  # Debian / Ubuntu
+  sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-nld poppler-utils
+  ```
+
+### 2. Clone and Install Dependencies
 ```bash
-# Criar ambiente virtual
+git clone -b portfolio-edition https://github.com/AzevedodaGraca/InvoiceSystem.git
+cd InvoiceSystem
+
 python3 -m venv .venv
-
-# Activar o ambiente virtual
-# No macOS/Linux:
 source .venv/bin/activate
-# No Windows:
-# .venv\Scripts\activate
-```
-
-### 3.2 Instalação das Dependências
-```bash
 pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 3.3 Variáveis de Ambiente
-Copie o modelo de configuração:
+### 3. Configure Environment Variables
 ```bash
 cp .env.example .env
 ```
+Generate local authentication secrets (never commit `.env`):
+```bash
+# Generate an Argon2id password hash
+.venv/bin/python -c "from argon2 import PasswordHasher; import getpass; print(PasswordHasher().hash(getpass.getpass('Password: ')))"
 
-Campos disponíveis no `.env`:
-| Variável | Descrição | Valor por Omissão |
+# Generate a 32-byte random secret (use separate values for SESSION_SECRET_KEY and ADMIN_API_KEY)
+.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+### 4. Start Local PostgreSQL and Run Migrations
+```bash
+docker compose up -d postgres
+.venv/bin/alembic upgrade head
+```
+
+### 5. Run the Application
+```bash
+.venv/bin/uvicorn src.main:app --reload --port 8000
+```
+Open http://localhost:8000 (interactive Swagger docs are available at http://localhost:8000/docs when `APP_ENV=development`).
+
+---
+
+## Environment Variable Configuration
+
+All variables below use placeholders only. See [`.env.example`](.env.example) for the complete template.
+
+| Variable | Description | Example / Default |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | Ligação assíncrona para o FastAPI (`asyncpg`) | `postgresql+asyncpg://postgres:postgres@localhost:5433/invoice_db` |
-| `SYNC_DATABASE_URL` | Ligação síncrona para Alembic e Celery (`psycopg`) | `postgresql+psycopg://postgres:postgres@localhost:5433/invoice_db` |
-| `CELERY_BROKER_URL` | URL do broker Redis para tarefas em fila | `redis://localhost:6380/0` |
-| `CELERY_RESULT_BACKEND` | URL de backend de resultados Celery | `redis://localhost:6380/0` |
-| `GEMINI_API_KEY` | Chave Google Gemini (opcional; fallback para regex) | `PLACEHOLDER_REQUIRED` |
-| `UPLOAD_DIR` | Directório para armazenamento de ficheiros | `./uploads` |
-| `LOG_LEVEL` | Nível de detalhe do logging | `INFO` |
-
-> [!NOTE]
-> O ficheiro `.env` está configurado no `.gitignore` e não deve ser versionado no Git para salvaguardar credenciais.
-
----
-
-## 4. Inicialização dos Serviços e Base de Dados
-
-### 4.1 Iniciar PostgreSQL e Redis via Docker
-```bash
-docker-compose up -d
-```
-O `docker-compose.yml` inclui *healthchecks* automáticos para assegurar a prontidão dos serviços antes das ligações da API.
-
-### 4.2 Executar Migrações Alembic
-```bash
-alembic upgrade head
-```
-Histórico de migrações:
-1. `a001_initial_tables`: Criação inicial das tabelas `invoices` e `jobs`.
-2. `afc8b975b79d_extend_invoice_model`: Adição de campos financeiros e endereços.
-3. `b201_add_invoice_tracking`: Adição de rastreabilidade (`invoice_number`, `original_filename`, `stored_filename`, `file_hash`).
+| `APP_ENV` | Runtime mode (`development` or `production`) | `development` |
+| `DATABASE_URL` | Async PostgreSQL URI (`asyncpg`) | `postgresql+asyncpg://user:pass@host:5432/db` |
+| `SYNC_DATABASE_URL` | Sync PostgreSQL URI (`psycopg` v3, used by Alembic) | `postgresql+psycopg://user:pass@host:5432/db?sslmode=require` |
+| `DB_POOL_SIZE` | SQLAlchemy connection pool size | `10` (`3` on Supabase Free) |
+| `DB_MAX_OVERFLOW` | SQLAlchemy max overflow connections | `20` (`5` on Supabase Free) |
+| `DB_SSL_MODE` | PostgreSQL TLS mode (`require` for Supabase) | *(empty locally)* |
+| `DB_STATEMENT_CACHE_SIZE` | Optional `asyncpg` statement cache size (`0` for PgBouncer transaction pooler) | *(empty)* |
+| `ASYNC_PROCESSING_ENABLED` | Must remain `false` in Portfolio Edition | `false` |
+| `SESSION_BACKEND` | Session mechanism (`signed`) | `signed` |
+| `SESSION_SECRET_KEY` | HMAC-SHA256 signing secret (`>= 32` random chars) | `replace_with_32_plus_random_chars` |
+| `SESSION_TTL_HOURS` | Signed session lifetime in hours | `12` |
+| `APP_ADMIN_USERNAME` | Administrator username | `admin` |
+| `APP_ADMIN_PASSWORD_HASH` | Argon2id password hash (`$argon2id$...`) | `replace_with_argon2id_hash` |
+| `ADMIN_API_KEY` | Operational API key for `X-Admin-Key` (`>= 16` chars) | `replace_with_random_admin_key` |
+| `CORS_ORIGINS` | Comma-separated allowed origins (empty = same-origin) | `https://app.invoicesystem26.nl` |
+| `STORAGE_BACKEND` | Storage provider (`local` or `supabase`) | `local` (`supabase` in production) |
+| `SUPABASE_URL` | Supabase project URL (`https://<ref>.supabase.co`) | `https://your-project-ref.supabase.co` |
+| `SUPABASE_SERVICE_ROLE_KEY` | Server-side Supabase secret key (never exposed to clients) | `replace_with_supabase_secret_key` |
+| `SUPABASE_STORAGE_BUCKET` | Private Supabase Storage bucket name | `invoices` |
+| `SUPABASE_STORAGE_TIMEOUT_SECONDS` | HTTP timeout for Supabase Storage requests | `15` |
+| `OCR_MAX_PAGES` | Maximum pages converted for OCR | `20` (`10` on Render Free) |
+| `OCR_DPI` | Image DPI used during OCR conversion | `200` (`150` on Render Free) |
+| `UPLOAD_DIR` | Local upload directory when `STORAGE_BACKEND=local` | `./uploads` |
+| `LOG_LEVEL` | Application log level | `INFO` |
 
 ---
 
-## 5. Execução da Aplicação
+## Testing
 
-### 5.1 Servidor da API (FastAPI)
+The test suite includes **211 automated tests** covering authentication, signed sessions, rate limiting, storage backends, path traversal prevention, upload validation, OCR limits, duplicate detection, advisory-lock concurrency, Alembic migration safety, and production configuration validation.
+
 ```bash
-uvicorn src.main:app --reload --port 8000
+# Run the complete test suite (against local development PostgreSQL)
+.venv/bin/pytest tests/
+
+# Run targeted Portfolio Edition storage, auth, and migration tests
+.venv/bin/pytest tests/test_portfolio_storage.py tests/test_portfolio_auth_and_sync.py tests/test_e502_migration.py -v
 ```
-O servidor estará acessível em `http://localhost:8000`.
 
-### 5.2 Documentação Interactiva
-- **Swagger UI**: [http://localhost:8000/docs](http://localhost:8000/docs)
-- **ReDoc**: [http://localhost:8000/redoc](http://localhost:8000/redoc)
-- **OpenAPI Schema**: [http://localhost:8000/openapi.json](http://localhost:8000/openapi.json)
-
-### 5.3 Execução em Contentor Docker (Opcional)
+For post-deployment non-destructive verification against a live HTTPS instance:
 ```bash
-# Construção da imagem Docker baseada em Python 3.12-slim
-docker build -t invoice-system:latest .
-
-# Execução do contentor
-docker run -p 8000:8000 --env-file .env invoice-system:latest
+.venv/bin/python scripts/smoke_test.py https://app.invoicesystem26.nl
 ```
 
 ---
 
-## 6. Referência da API
+## Deployment Overview (Render Free + Supabase Free)
 
-### `POST /api/v1/upload-invoice`
-- **Descrição:** Envia uma factura PDF com validação rigorosa de assinatura mágica, limite de 10 MB, cálculo SHA-256 e parsing imediato.
-- **Content-Type:** `multipart/form-data` (`file`: ficheiro PDF).
-- **Respostas:**
-  - `201 Created`: Factura aceite, processada e persistida.
-  - `400 Bad Request`: Extensão inválida ou assinatura do ficheiro não corresponde a `%PDF-`.
-  - `409 Conflict`: Conteúdo duplicado já existente na base de dados (mesmo SHA-256).
-  - `413 Request Entity Too Large`: Ficheiro ultrapassa o limite de 10 MB.
-  - `415 Unsupported Media Type`: MIME type inválido.
-
-### `GET /api/v1/invoice/{invoice_id}`
-- **Descrição:** Obtém os detalhes completos de uma factura pelo seu identificador (UUID). Suporta também consulta por ID de Job.
-- **Respostas:**
-  - `200 OK`: Devolve o objecto `JobResponse` contendo o registo da factura.
-  - `404 Not Found`: Factura ou Job inexistente.
-
-### `GET /api/v1/invoices`
-- **Descrição:** Listagem paginada de facturas com filtros opcionais e ordenação estável (`created_at DESC, id DESC`).
-- **Parâmetros de Query:**
-  - `limit` (int, default `20`, min `1`, max `100`): Limite de registos por página.
-  - `offset` (int, default `0`, min `0`): Deslocamento para paginação.
-  - `company_name` (str, opcional): Pesquisa parcial sem distinção entre maiúsculas/minúsculas.
-  - `supplier` (str, opcional): Alias para `company_name`.
-  - `invoice_number` (str, opcional): Pesquisa parcial por número de factura.
-  - `invoice_date` (date, `YYYY-MM-DD`, opcional): Filtro por data exacta.
-  - `start_date` / `end_date` (date, opcional): Intervalo de datas.
-- **Respostas:**
-  - `200 OK`: Lista de facturas (`List[InvoiceListResponse]`).
-  - `400 Bad Request`: Se `start_date > end_date`.
-  - `422 Unprocessable Entity`: Parâmetros de paginação inválidos.
-
-### `GET /api/v1/invoice/{invoice_id}/pdf`
-- **Descrição:** Download seguro do PDF original associado à factura.
-- **Respostas:**
-  - `200 OK`: Ficheiro em streaming (`application/pdf`) com cabeçalho `Content-Disposition`.
-  - `400 Bad Request`: Tentativa de *Path Traversal* ou nome de ficheiro inválido.
-  - `404 Not Found`: Factura inexistente ou ficheiro ausente no servidor.
+1. **Supabase Free (EU Central / Frankfurt):**
+   - Provision a PostgreSQL database and obtain the IPv4-compatible **Session Pooler** connection URI (port `5432`).
+   - Create a private Storage bucket named `invoices` (`public = false`, 10 MB file size limit, `application/pdf` allowed MIME type).
+   - Apply schema migrations once via `alembic upgrade head` using `SYNC_DATABASE_URL` with `?sslmode=require`.
+2. **Render Free Web Service (Docker, EU Central / Frankfurt):**
+   - Deploy from the `portfolio-edition` branch using the root [`Dockerfile`](Dockerfile).
+   - Configure all production environment variables (`APP_ENV=production`, `STORAGE_BACKEND=supabase`, `DB_SSL_MODE=require`, `DB_POOL_SIZE=3`, `DB_MAX_OVERFLOW=5`, `OCR_MAX_PAGES=10`, `OCR_DPI=150`, and freshly generated secrets).
+   - Set Health Check Path to `/health`.
+3. **Custom Domain & TLS (`app.invoicesystem26.nl`):**
+   - Add `app.invoicesystem26.nl` under Render Custom Domains and point a `CNAME` record for `app` in TransIP DNS to the Render service hostname. Render automatically provisions and renews Let's Encrypt TLS certificates.
 
 ---
 
-## 7. Execução dos Testes Automatizados
+## Current Limitations & Future Improvements
 
-A suíte de testes unitários e de integração cobre upload, segurança, consultas, paginação, integridade de dados e download:
+### Free-Tier Hosting Limitations
+- **Cold starts (Render Free):** The web service spins down after 15 minutes of inactivity; the first request after idle takes ~30–60 seconds to wake.
+- **Memory ceiling (512 MB RAM / 0.1 CPU):** Synchronous OCR runs in-process with `--workers 1`, `OCR_MAX_PAGES=10`, and `OCR_DPI=150` to stay within free-tier memory bounds.
+- **Database inactivity pause (Supabase Free):** Free Supabase projects pause automatically after 7 days without database activity and can be resumed from the Supabase Dashboard without data loss.
+- **In-memory revocation & rate limiting:** Without Redis, revoked logout `jti` entries and per-IP login attempt counters reset on container restart (mitigated by `--workers 1`, client cookie removal on logout, and a 12-hour token TTL).
+- **No automated database backups on Supabase Free:** Suitable for a portfolio demonstration; real sensitive accounting records should use the VPS edition (`github-clean`) with encrypted Stage 6.2 backups.
 
-```bash
-# Executar toda a suíte de testes
-.venv/bin/python -m unittest discover -s tests -v
-```
-
-### Módulos de Teste
-1. **`tests/test_upload_security.py`** (5 testes):
-   - Streaming em blocos com limite de 10 MB.
-   - Rejeição de assinaturas PDF inválidas (`%PDF-`).
-   - Detecção de duplicados com retorno **HTTP 409 Conflict**.
-   - Limpeza garantida de ficheiros parciais em falha.
-2. **`tests/test_invoice_query.py`** (8 testes):
-   - Consulta individual por ID com metadados completos.
-   - Resposta HTTP 404 para ID inexistente.
-   - Paginação determinística e sem sobreposição.
-   - Validação estrita de limites (`limit <= 100`, `offset >= 0`).
-   - Filtros por `company_name`, `supplier` e `invoice_number`.
-   - Filtros por data exacta e intervalo (`start_date` e `end_date`).
-   - Ordenação estável descendente.
-   - Garantia de não vazamento de caminhos absolutos ou credenciais.
-3. **`tests/test_invoice_download.py`** (5 testes):
-   - Download de PDF existente com conteúdo binário verificado.
-   - Cabeçalhos `Content-Type` e `Content-Disposition` conformes.
-   - Fallback de nome de download quando `original_filename` está omisso.
-   - Tratamento de ficheiros em falta no disco (404 sem apagar registos da BD).
-   - Mitigação de tentativas de *Path Traversal* (rejeição segura 400).
-4. **`tests/test_persistence.py`** (2 testes):
-   - Persistência e integridade relacional no PostgreSQL.
-   - Suporte a retrocompatibilidade com campos nulos.
-5. **`tests/test_e2e_flow.py`** (1 teste):
-   - Fluxo completo de ponta a ponta: upload de PDF gerado em memória, extracção digital, persistência e validação por API.
+### Planned Improvements
+- Granular invoice line-item extraction and CSV/Excel export.
+- Multi-user / multi-tenant workspace isolation.
+- Optional background job queue when deployed on paid infrastructure (available in the `github-clean` VPS edition).
 
 ---
 
-## 8. Limitações Conhecidas e Funcionalidades Futuras
+## Author
 
-- **Autenticação e Multi-Tenancy**: A versão 1.0 não inclui autenticação (JWT / OAuth2). Recomendado isolamento por utilizador/empresa em versões futuras.
-- **Tabelas de Itens da Factura (Line Items)**: A extracção actual foca-se nos totais, cabeçalho e metadados fiscais; extracção granular de linhas individuais está prevista para v2.0.
-- **Armazenamento em Nuvem**: O armazenamento actual é local via sistema de ficheiros (`UPLOAD_DIR`). A integração com S3 ou Google Cloud Storage é recomendada para arquiteturas distribuídas.
-- **Operações de Ciclo de Vida**: Operações de actualização manual (`PATCH`) e anulação (`DELETE`) não estão expostas na v1.0 para preservar a imutabilidade do histórico fiscal.
+Developed and maintained by **AzevedodaGraca** — [GitHub Repository](https://github.com/AzevedodaGraca/InvoiceSystem).
